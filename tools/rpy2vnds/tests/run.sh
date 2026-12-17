@@ -13,4 +13,15 @@ mkdir -p "$tmp/game/game"
 python3 -I "$here/make_rpa.py" "$tmp/game/game/archive.rpa" "$tmp/src"
 "$here/../rpy2vnds" "$tmp/game" "$tmp/out" 2>/dev/null
 HT_TEXT=1 "$here/../../hosttest/hosttest" run "$tmp/out" 1000 1 2>/dev/null | sed -n 's/^TEXT\[\(.*\)\]$/\1/p' > "$tmp/got.txt"
-if diff -u "$here/expected.txt" "$tmp/got.txt"; then echo "rpy2vnds test: OK"; else echo "rpy2vnds test: FAILED"; exit 1; fi
+diff -u "$here/expected.txt" "$tmp/got.txt" || { echo "rpy2vnds test (rpyc + rpa): FAILED"; exit 1; }
+echo "rpy2vnds test (rpyc + rpa): OK"
+
+# source-only game (.rpy)
+mkdir -p "$tmp/rpy/game"
+cp "$here/rpygame/script.rpy" "$tmp/rpy/game/"
+for f in room.png "eileen happy.png" "eileen sad.png"; do cp "$tmp/src/room.png" "$tmp/rpy/game/$f"; done
+: > "$tmp/rpy/game/theme.ogg"
+"$here/../rpy2vnds" "$tmp/rpy" "$tmp/rpyout" 2>/dev/null
+HT_TEXT=1 "$here/../../hosttest/hosttest" run "$tmp/rpyout" 1000 1 2>/dev/null | sed -n 's/^TEXT\[\(.*\)\]$/\1/p' > "$tmp/got2.txt"
+diff -u "$here/expected_rpy.txt" "$tmp/got2.txt" || { echo "rpy2vnds test (rpy): FAILED"; cat "$tmp/rpyout/renpy_import.txt"; exit 1; }
+echo "rpy2vnds test (rpy): OK"

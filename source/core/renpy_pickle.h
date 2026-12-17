@@ -54,6 +54,18 @@ public:
     // Source of a renpy.ast.PyCode (or a PyExpr / plain string).
     std::string pyCode(int v) const;
 
+    // ---- building values by hand (used by the .rpy parser to produce the same tree)
+    void clear();
+    int mkNone() { return add(NONE); }
+    int mkBool(bool b);
+    int mkInt(int64_t i);
+    int mkStr(const std::string& s);
+    int mkSeq(Kind k, const std::vector<int>& items);  // TUPLE / LIST
+    int mkObject(const std::string& cls);              // OBJECT with an empty DICT state
+    void setAttr(int obj, const char* name, int v);    // adds or replaces
+    void append(int list, int v);
+    void setRoot(int v) { root_ = v; }
+
 private:
     int add(Kind k);
     int newStr(Kind k, const uint8_t* p, size_t n);

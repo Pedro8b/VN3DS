@@ -14,6 +14,7 @@
 
 #include "renpy_archive.h"
 #include "renpy_pickle.h"
+#include "renpy_rpy.h"
 #include "util.h"
 #include "vfs.h"
 
@@ -1613,19 +1614,16 @@ bool Converter::run(const std::string& gamePathIn, const std::string& outDir) {
         st_.error = "no files in " + gameDir;
         return false;
     }
-    // scripts: compiled .rpyc outside renpy/ and tl/
+    // scripts outside renpy/ and tl/: compiled .rpyc, or the .rpy source when there is no .rpyc
     std::vector<std::string> scripts;
-    int sourceOnly = 0;
     for (auto& kv : files_) {
         const std::string& p = kv.first;
         if (startsWith(p, "renpy/") || startsWith(p, "tl/") || p.find("/tl/") != std::string::npos) continue;
         std::string e = fileExt(p);
-        if (e == "rpyc") scripts.push_back(p);
-        else if (e == "rpy" && !files_.count(p + "c")) sourceOnly++;
+        if (e == "rpyc" || (e == "rpy" && !files_.count(p + "c"))) scripts.push_back(p);
     }
-    if (sourceOnly) notes_.push_back(strf("%d .rpy file(s) without .rpyc were not read (source scripts are not supported yet)", sourceOnly));
     if (scripts.empty()) {
-        st_.error = "no compiled scripts (.rpyc) found";
+        st_.error = "no Ren'Py scripts (.rpyc / .rpy) found";
         return false;
     }
     autoImages();
@@ -1647,7 +1645,17 @@ bool Converter::run(const std::string& gamePathIn, const std::string& outDir) {
         const GameFile* f = findFile(scripts[i]);
         std::string err;
         std::unique_ptr<Pickle> pk(new Pickle());
-        if (!f || !readFile(*f, data) || !loadRpyc(data, *pk, &err)) {
+        bool ok = f && readFile(*f, data);
+        if (ok && fileExt(scripts[i]) == "rpy") {
+            ok = parseRpy(std::string(data.begin(), data.end()), *pk, &err);
+        } else if (ok && !loadRpyc(data, *pk, &err)) {
+            // unreadable .rpyc (obfuscated or damaged): fall back to the source if there is one
+            const GameFile* src = findFile(stripExt(scripts[i]) + ".rpy");
+            std::vector<uint8_t> text;
+            ok = src && readFile(*src, text) && parseRpy(std::string(text.begin(), text.end()), *pk, &err);
+            if (ok) notes_.push_back(scripts[i] + " unreadable (" + err + "), used the .rpy source");
+        }
+        if (!ok) {
             notes_.push_back("cannot read " + scripts[i] + ": " + err);
             continue;
         }

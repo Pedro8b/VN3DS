@@ -596,5 +596,64 @@ std::string Pickle::pyCode(int v) const {
     return str(v);
 }
 
+void Pickle::clear() {
+    vals_.clear();
+    memo_.clear();
+    err_.clear();
+    root_ = -1;
+}
+
+int Pickle::mkBool(bool b) {
+    int v = add(BOOL);
+    vals_[v].i = b;
+    return v;
+}
+
+int Pickle::mkInt(int64_t i) {
+    int v = add(INT);
+    vals_[v].i = i;
+    return v;
+}
+
+int Pickle::mkStr(const std::string& s) {
+    int v = add(STR);
+    vals_[v].s = s;
+    return v;
+}
+
+int Pickle::mkSeq(Kind k, const std::vector<int>& items) {
+    int v = add(k);
+    vals_[v].items = items;
+    return v;
+}
+
+int Pickle::mkObject(const std::string& cls) {
+    int c = add(CLASS);
+    vals_[c].s = cls;
+    int st = add(DICT);
+    int o = add(OBJECT);
+    vals_[o].cls = c;
+    vals_[o].state = st;
+    return o;
+}
+
+void Pickle::setAttr(int obj, const char* name, int v) {
+    if (kind(obj) != OBJECT) return;
+    int st = vals_[obj].state;
+    std::vector<int>& it = vals_[st].items;
+    for (size_t k = 0; k + 1 < it.size(); k += 2)
+        if (vals_[it[k]].s == name) {
+            it[k + 1] = v;
+            return;
+        }
+    int key = mkStr(name);
+    vals_[st].items.push_back(key);
+    vals_[st].items.push_back(v);
+}
+
+void Pickle::append(int list, int v) {
+    if (list >= 0) vals_[list].items.push_back(v);
+}
+
 }  // namespace py
 }  // namespace vn
