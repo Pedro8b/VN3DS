@@ -5,5 +5,7 @@ First monologue paragraph.
 Second monologue paragraph.
 Eileen: Pick one.
 Score is 10.
+b=7 yes Kim
+d=1 ok=1
 Moved.
 The end.

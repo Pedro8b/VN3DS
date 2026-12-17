@@ -43,6 +43,22 @@ label start:
         "Too high."
     else:
         "Too low."
+    python:
+        a = 3
+        b = a * 2 + (1 - a + 3)
+        if b > 5 and a in (1, 3):
+            msg = "yes"
+        elif b == 0:
+            msg = "zero"
+        else:
+            msg = "no"
+        name = renpy.input("Name?", default="Kim")
+        renpy.notify("ignored")
+    "b=[b] [msg] [name]"
+    $ d = renpy.random.randint(1, 1); ok = not (d != 1)
+    if renpy.seen_label("bad_end") or not ok:
+        "seen"
+    "d=[d] ok=[ok]"
     $ persistent.seen = True
     show eileen happy at slightleft
     show eileen sad at slide

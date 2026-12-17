@@ -201,6 +201,11 @@ struct Sprite {
     int x = 0, y = 0;
 };
 
+struct PyLine {
+    int indent;
+    std::string text;
+};
+
 struct CondExpr {
     enum T { CMP, AND, OR, NOT, CONST, BAD } t = BAD;
     std::string a, op, b;
@@ -243,6 +248,8 @@ private:
     void whileStmt(Pickle& pk, int node);
     void userStatement(Pickle& pk, int node);
     void python(const std::string& code);
+    bool pythonLine(const std::string& l);
+    void pythonBlock(const std::vector<PyLine>& lines, int from, int to);
     bool assignment(const std::string& line);
     void jumpTo(const std::string& label);
     void callLabel(const std::string& label);
@@ -258,6 +265,13 @@ private:
     // ---- conditions
     int parseCond(const std::vector<Tok>& t, size_t& i, int level);
     int parseOperand(const std::vector<Tok>& t, size_t& i, std::string& out);
+    int valueAtom(const std::vector<Tok>& t, size_t& i, std::string& out);
+    int valueTerm(const std::vector<Tok>& t, size_t& i, std::string& out);
+    int valueSum(const std::vector<Tok>& t, size_t& i, std::string& out);
+    std::string multiply(const std::string& x, int k);
+    std::vector<std::string> pre_;  // lines computing temporaries for the current expression
+    int tmp_ = 0;
+    bool seenUsed_ = false;  // renpy.seen_label() is used: labels record visits in globals
     bool compileCond(const std::string& expr, std::string& ifLine);
     void emitCond(int e, const std::string& flag);
 
@@ -1432,36 +1446,125 @@ int addCond(std::vector<CondExpr>& v, const CondExpr& c) {
 
 static std::vector<CondExpr> gCond;  // scratch, reset per condition
 
-int Converter::parseOperand(const std::vector<Tok>& t, size_t& i, std::string& out) {
+// Value expressions for VNDS, which only has "setvar x =|+|- value". Sums and
+// differences of variables and literals, multiplication by a small constant and
+// renpy.random.randint() are computed into temporaries (__eN) by lines collected in
+// pre_; the result is a single VNDS operand. Returns 0 on failure, 1 number, 2 string.
+int Converter::valueAtom(const std::vector<Tok>& t, size_t& i, std::string& out) {
     if (i >= t.size()) return 0;
     const Tok& k = t[i];
+    if (k.t == Tok::OP && k.s == "(") {
+        i++;
+        int r = valueSum(t, i, out);
+        if (!r || i >= t.size() || t[i].s != ")") return 0;
+        i++;
+        return r;
+    }
+    if (k.t == Tok::OP && k.s == "-") {
+        i++;
+        std::string x;
+        int r = valueAtom(t, i, x);
+        if (r != 1) return 0;
+        if (!x.empty() && std::isdigit((unsigned char)x[0])) {
+            out = "-" + x;
+            return 1;
+        }
+        std::string tmp = strf("__e%d", ++tmp_);
+        pre_.push_back("setvar " + tmp + " = 0");
+        pre_.push_back("setvar " + tmp + " - " + x);
+        out = tmp;
+        return 1;
+    }
     if (k.t == Tok::NAME) {
         if (k.s == "True") out = "1";
         else if (k.s == "False" || k.s == "None") out = "0";
-        else out = varName(k.s);
+        else if ((k.s == "renpy.random.randint" || k.s == "random.randint") && i + 5 < t.size() && t[i + 1].s == "(" &&
+                 t[i + 3].s == "," && t[i + 5].s == ")") {
+            std::string lo, hi;
+            size_t j = i + 2;
+            if (valueAtom(t, j, lo) != 1) return 0;
+            j = i + 4;
+            if (valueAtom(t, j, hi) != 1) return 0;
+            std::string tmp = strf("__e%d", ++tmp_);
+            pre_.push_back("random " + tmp + " " + lo + " " + hi);
+            out = tmp;
+            i += 6;
+            return 1;
+        } else if (k.s == "renpy.seen_label" && i + 3 < t.size() && t[i + 1].s == "(" && t[i + 2].t == Tok::STR &&
+                   t[i + 3].s == ")") {
+            seenUsed_ = true;
+            out = "__seen_" + t[i + 2].s;
+            i += 4;
+            return 1;
+        } else out = varName(k.s);
         i++;
-        if (i < t.size() && (t[i].s == "(" || t[i].s == "[")) return 0;  // call / index
+        if (i < t.size() && (t[i].s == "(" || t[i].s == "[")) return 0;  // other calls / indexing
         return 1;
     }
     if (k.t == Tok::NUM) {
-        if (k.s.find('.') != std::string::npos) return 0;
+        if (k.s.find('.') != std::string::npos || k.s.find_first_not_of("0123456789") != std::string::npos) return 0;
         out = k.s;
         i++;
         return 1;
     }
-    if (k.t == Tok::OP && k.s == "-" && i + 1 < t.size() && t[i + 1].t == Tok::NUM) {
-        out = "-" + t[i + 1].s;
-        i += 2;
-        return 1;
-    }
     if (k.t == Tok::STR) {
-        if (k.s.find('"') != std::string::npos) return 0;
+        if (k.s.find('"') != std::string::npos || k.s.find('\n') != std::string::npos) return 0;
         out = "\"" + k.s + "\"";
         i++;
-        return 2;  // string
+        return 2;
     }
     return 0;
 }
+
+int Converter::valueTerm(const std::vector<Tok>& t, size_t& i, std::string& out) {
+    // k * x  or  x * k  with a small constant k
+    if (i + 1 < t.size() && t[i].t == Tok::NUM && t[i + 1].s == "*") {
+        int k = atoi(t[i].s.c_str());
+        i += 2;
+        std::string x;
+        if (valueAtom(t, i, x) != 1 || k < 0 || k > 32) return 0;
+        out = multiply(x, k);
+        return 1;
+    }
+    int r = valueAtom(t, i, out);
+    while (r == 1 && i + 1 < t.size() && t[i].s == "*" && t[i + 1].t == Tok::NUM) {
+        int k = atoi(t[i + 1].s.c_str());
+        if (k < 0 || k > 32 || t[i + 1].s.find('.') != std::string::npos) return 0;
+        i += 2;
+        out = multiply(out, k);
+    }
+    if (i < t.size() && (t[i].s == "*" || t[i].s == "/" || t[i].s == "//" || t[i].s == "%" || t[i].s == "**")) return 0;
+    return r;
+}
+
+std::string Converter::multiply(const std::string& x, int k) {
+    std::string tmp = strf("__e%d", ++tmp_);
+    pre_.push_back("setvar " + tmp + " = 0");
+    for (int n = 0; n < k; n++) pre_.push_back("setvar " + tmp + " + " + x);
+    return tmp;
+}
+
+int Converter::valueSum(const std::vector<Tok>& t, size_t& i, std::string& out) {
+    int r = valueTerm(t, i, out);
+    if (!r) return 0;
+    if (i >= t.size() || (t[i].s != "+" && t[i].s != "-")) return r;
+    std::string tmp = strf("__e%d", ++tmp_);
+    pre_.push_back("setvar " + tmp + " = " + out);
+    while (i < t.size() && (t[i].s == "+" || t[i].s == "-")) {
+        char op = t[i].s[0];
+        i++;
+        std::string b;
+        int rb = valueTerm(t, i, b);
+        if (!rb) return 0;
+        if (rb == 2) r = 2;
+        if (op == '-' && r == 2) return 0;
+        pre_.push_back("setvar " + tmp + " " + op + " " + b);
+    }
+    out = tmp;
+    return r;
+}
+
+int Converter::parseOperand(const std::vector<Tok>& t, size_t& i, std::string& out) { return valueSum(t, i, out); }
 
 // level 0 = or, 1 = and, 2 = not, 3 = comparison
 int Converter::parseCond(const std::vector<Tok>& t, size_t& i, int level) {
@@ -1502,8 +1605,50 @@ int Converter::parseCond(const std::vector<Tok>& t, size_t& i, int level) {
     }
     CondExpr c;
     c.t = CondExpr::CMP;
+    // renpy.random.random() < 0.3  ->  random 0..999 < 300
+    if (i + 4 < t.size() && t[i].s == "renpy.random.random" && t[i + 1].s == "(" && t[i + 2].s == ")" &&
+        (t[i + 3].s == "<" || t[i + 3].s == "<=" || t[i + 3].s == ">" || t[i + 3].s == ">=") && t[i + 4].t == Tok::NUM) {
+        std::string tmp = strf("__e%d", ++tmp_);
+        pre_.push_back("random " + tmp + " 0 999");
+        c.a = tmp;
+        c.op = t[i + 3].s;
+        c.b = std::to_string((int)lround(atof(t[i + 4].s.c_str()) * 1000));
+        i += 5;
+        return addCond(gCond, c);
+    }
     int ka = parseOperand(t, i, c.a);
     if (!ka) return -1;
+    // x in [a, b] / x not in (a, b)
+    bool notIn = i + 1 < t.size() && t[i].s == "not" && t[i + 1].s == "in";
+    if (i < t.size() && (t[i].s == "in" || notIn)) {
+        i += notIn ? 2 : 1;
+        if (i >= t.size() || (t[i].s != "[" && t[i].s != "(")) return -1;
+        std::string close = t[i].s == "[" ? "]" : ")";
+        i++;
+        int acc = -1;
+        while (i < t.size() && t[i].s != close) {
+            CondExpr e;
+            e.t = CondExpr::CMP;
+            e.a = c.a;
+            e.op = notIn ? "!=" : "==";
+            int kb = parseOperand(t, i, e.b);
+            if (!kb) return -1;
+            if (kb == 2 && ka != 2) std::swap(e.a, e.b);
+            int idx = addCond(gCond, e);
+            if (acc < 0) acc = idx;
+            else {
+                CondExpr j;
+                j.t = notIn ? CondExpr::AND : CondExpr::OR;
+                j.l = acc;
+                j.r = idx;
+                acc = addCond(gCond, j);
+            }
+            if (i < t.size() && t[i].s == ",") i++;
+        }
+        if (i >= t.size() || acc < 0) return -1;
+        i++;
+        return acc;
+    }
     std::string op;
     if (i < t.size()) {
         const std::string& s = t[i].s;
@@ -1576,6 +1721,7 @@ void Converter::emitCond(int e, const std::string& flag) {
 // Emits whatever is needed and returns the "if ..." line that opens the true branch.
 bool Converter::compileCond(const std::string& expr, std::string& ifLine) {
     gCond.clear();
+    pre_.clear();
     auto t = lex(expr);
     size_t i = 0;
     int e = parseCond(t, i, 0);
@@ -1584,6 +1730,8 @@ bool Converter::compileCond(const std::string& expr, std::string& ifLine) {
         ifLine = "if 1 == 0";
         return false;
     }
+    for (auto& l : pre_) line(l);
+    pre_.clear();
     const CondExpr& c = gCond[e];
     if (c.t == CondExpr::CMP) {
         ifLine = "if " + c.a + " " + c.op + " " + c.b;
@@ -1767,56 +1915,210 @@ bool Converter::assignment(const std::string& l) {
     auto t = lex(l);
     if (t.size() < 3 || t[0].t != Tok::NAME) return false;
     std::string op = t[1].s;
-    if (op != "=" && op != "+=" && op != "-=") return false;
+    if (op != "=" && op != "+=" && op != "-=" && op != "*=") return false;
     bool global = startsWith(t[0].s, "persistent.");
     if (t[0].s.find('.') != std::string::npos && !global && !startsWith(t[0].s, "store.")) return false;
     std::string v = varName(t[0].s);
     const char* cmd = global ? "gsetvar" : "setvar";
-    size_t i = 2;
-    std::string a;
-    int ka = parseOperand(t, i, a);
-    if (!ka) return false;
-    if (i == t.size()) {
-        line(strf("%s %s %c %s", cmd, v.c_str(), op[0], a.c_str()));
+    pre_.clear();
+    gCond.clear();
+    std::vector<Tok> rhs(t.begin() + 2, t.end());
+    // name = renpy.input(...): no keyboard in VNDS scripts, use the default
+    if (op == "=" && !rhs.empty() && rhs[0].s == "renpy.input") {
+        std::string def = "Player";
+        for (size_t i = 0; i + 2 < rhs.size(); i++)
+            if (rhs[i].s == "default" && rhs[i + 1].s == "=" && rhs[i + 2].t == Tok::STR) def = rhs[i + 2].s;
+        unsupported("renpy.input (default name used)", def);
+        line(strf("%s %s = \"%s\"", cmd, v.c_str(), def.c_str()));
         return true;
     }
-    // x = y + 1 / x = x - 2
-    if (op == "=" && i + 2 <= t.size() && (t[i].s == "+" || t[i].s == "-")) {
-        char o = t[i].s[0];
-        size_t j = i + 1;
-        std::string b;
-        int kb = parseOperand(t, j, b);
-        if (!kb || j != t.size()) return false;
-        if (a != v) line(strf("%s %s = %s", cmd, v.c_str(), a.c_str()));
-        line(strf("%s %s %c %s", cmd, v.c_str(), o, b.c_str()));
+        if (op == "*=") {
+        if (rhs.size() != 1 || rhs[0].t != Tok::NUM) return false;
+        std::string x = multiply(v, atoi(rhs[0].s.c_str()));
+        for (auto& p : pre_) line(p);
+        line(strf("%s %s = %s", cmd, v.c_str(), x.c_str()));
         return true;
+    }
+    size_t i = 0;
+    std::string val;
+    int k = valueSum(rhs, i, val);
+    if (k && i == rhs.size()) {
+        for (auto& p : pre_) line(p);
+        line(strf("%s %s %c %s", cmd, v.c_str(), op[0], val.c_str()));
+        return true;
+    }
+    if (op != "=") return false;
+    // boolean expression: x = a > 3 and not b
+    pre_.clear();
+    gCond.clear();
+    i = 0;
+    int e = parseCond(rhs, i, 0);
+    if (e < 0 || i != rhs.size()) return false;
+    for (auto& p : pre_) line(p);
+    emitCond(e, "__f");
+    line(strf("%s %s = __f", cmd, v.c_str()));
+    return true;
+}
+
+// Python calls that only touch the interface: nothing to do in a VNDS script.
+static bool ignorablePython(const std::string& f) {
+    static const char* names[] = {"renpy.notify", "renpy.block_rollback", "renpy.fix_rollback", "renpy.save_persistent",
+                                  "_window_hide", "_window_show", "renpy.choice_for_skipping", "renpy.checkpoint",
+                                  "renpy.retain_after_load", "renpy.end_replay", "renpy.restart_interaction",
+                                  "renpy.free_memory", "renpy.music.set_volume", "renpy.sound.set_volume",
+                                  "renpy.music.set_pause", "renpy.hide_screen", "renpy.suspend_rollback",
+                                  "renpy.force_autosave", "renpy.take_screenshot", "renpy.clear_game_runtime",
+                                  "renpy.set_return_stack", "renpy.dynamic", "renpy.pop_call", "_dismiss_pause",
+                                  "renpy.mark_label_seen", "renpy.mark_image_seen", "renpy.vibrate", "achievement.grant",
+                                  "achievement.sync", "renpy.block_rollback", "renpy.rollback", "renpy.unlink_save",
+                                  "renpy.save", "preferences.set_volume", "renpy.game.preferences"};
+    for (const char* n : names)
+        if (f == n || startsWith(f, std::string(n) + ".")) return true;
+    return startsWith(f, "config.") || startsWith(f, "preferences.") || startsWith(f, "gui.") || startsWith(f, "style.") ||
+           startsWith(f, "_preferences.") || startsWith(f, "quick_menu") || startsWith(f, "_skipping") ||
+           startsWith(f, "_rollback") || startsWith(f, "_game_menu_screen");
+}
+
+bool Converter::pythonLine(const std::string& l) {
+    if (assignment(l)) return true;
+    auto t = lex(l);
+    if (t.empty()) return true;
+    const std::string& f = t[0].s;
+    if (f == "pass" || f == "import" || f == "from" || f == "global" || f == "nonlocal") return true;
+    if (ignorablePython(f)) return true;
+    if (t.size() >= 2 && t[1].s == "=" && ignorablePython(f)) return true;
+    if (t.size() >= 3 && f == "renpy.pause" && t[1].s == "(") {
+        flushVisuals(0);
+        if (t[2].t == Tok::NUM) line(strf("delay %d", (int)lround(atof(t[2].s.c_str()) * 60)));
+        else line("text !");
+        return true;
+    }
+    if (t.size() >= 3 && (f == "renpy.music.play" || f == "renpy.sound.play") && t[1].s == "(") {
+        std::string args = l.substr(l.find('(') + 1);
+        std::string p = audioPath(args.substr(0, args.find_first_of(",)")));
+        if (!p.empty()) line(f == "renpy.music.play" ? "music " + p : "sound " + p + " 1");
+        return true;
+    }
+    if (t.size() >= 2 && (f == "renpy.music.stop" || f == "renpy.sound.stop")) {
+        line(f == "renpy.music.stop" ? "music ~" : "sound ~");
+        return true;
+    }
+    if (t.size() >= 4 && (f == "renpy.jump" || f == "renpy.call") && t[1].s == "(" && t[2].t == Tok::STR) {
+        if (f == "renpy.jump") jumpTo(t[2].s);
+        else callLabel(t[2].s);
+        return true;
+    }
+    if (t.size() >= 3 && f == "renpy.with_statement" && t[1].s == "(") {
+        flushVisuals(transitionFrames(l.substr(l.find('(') + 1, l.rfind(')') - l.find('(') - 1)));
+        return true;
+    }
+    if (t.size() >= 3 && f == "renpy.say" && t[1].s == "(") {
+        // renpy.say(who, "text")
+        size_t c = 2;
+        std::string who = t[c].t == Tok::NAME && t[c].s != "None" ? t[c].s : "";
+        while (c < t.size() && t[c].s != ",") c++;
+        if (c + 1 < t.size() && t[c + 1].t == Tok::STR) {
+            flushVisuals(0);
+            auto ch = chars_.find(who);
+            std::string speaker = ch != chars_.end() ? convertText(ch->second.name) : "";
+            std::string text = convertText(t[c + 1].s);
+            line("text " + (speaker.empty() ? text : speaker + ": " + text));
+            st_.says++;
+            return true;
+        }
     }
     return false;
 }
 
+// A python block: assignments and known calls, with if / elif / else and while.
 void Converter::python(const std::string& code) {
-    for (auto& raw : split(code, '\n')) {
-        std::string l = trim(raw);
-        if (l.empty() || l[0] == '#') continue;
-        if (assignment(l)) continue;
-        auto t = lex(l);
-        if (t.size() >= 3 && t[0].s == "renpy.pause" && t[1].s == "(") {
-            flushVisuals(0);
-            if (t[2].t == Tok::NUM) line(strf("delay %d", (int)lround(atof(t[2].s.c_str()) * 60)));
-            else line("text !");
+    std::vector<PyLine> lines;
+    {
+        // join bracket continuations
+        std::string cur;
+        int depth = 0, indent = 0;
+        for (auto& raw : split(code, '\n')) {
+            std::string r = raw;
+            if (!r.empty() && r.back() == '\r') r.pop_back();
+            if (depth == 0) {
+                std::string tr = trim(r);
+                if (tr.empty() || tr[0] == '#') continue;
+                indent = (int)(r.find_first_not_of(" \t"));
+                cur = tr;
+            } else {
+                cur += " " + trim(r);
+            }
+            for (char c : r) {
+                if (c == '(' || c == '[' || c == '{') depth++;
+                if (c == ')' || c == ']' || c == '}') depth--;
+            }
+            if (depth <= 0) {
+                depth = 0;
+                // "a = 1; b = 2"
+                for (auto& part : split(cur, ';'))
+                    if (!trim(part).empty()) lines.push_back(PyLine{indent, trim(part)});
+            }
+        }
+    }
+    pythonBlock(lines, 0, (int)lines.size());
+}
+
+void Converter::pythonBlock(const std::vector<PyLine>& L, int from, int to) {
+    for (int i = from; i < to;) {
+        const int ind = L[i].indent;
+        int end = i + 1;
+        while (end < to && L[end].indent > L[i].indent) end++;
+        std::string tx = L[i].text;
+        bool head = !tx.empty() && tx.back() == ':';
+        if (head && (startsWith(tx, "if ") || startsWith(tx, "while "))) {
+            bool isWhile = startsWith(tx, "while ");
+            std::string cond = trim(tx.substr(isWhile ? 6 : 3, tx.size() - (isWhile ? 7 : 4)));
+            if (isWhile) {
+                std::string top = strf("__w%d", ++counter_);
+                line("label " + top);
+                std::string ifl;
+                compileCond(cond, ifl);
+                line(ifl);
+                pythonBlock(L, i + 1, end);
+                line("goto " + top);
+                line("fi");
+                i = end;
+                continue;
+            }
+            // if / elif / else chain
+            std::string taken = strf("__c%d", ++counter_);
+            line("setvar " + taken + " = 0");
+            int opened = 0;
+            for (;;) {
+                if (opened) line("if " + taken + " == 0");
+                std::string ifl;
+                compileCond(cond, ifl);
+                line(ifl);
+                line("setvar " + taken + " = 1");
+                pythonBlock(L, i + 1, end);
+                line("fi");
+                if (opened) line("fi");
+                opened++;
+                i = end;
+                if (i < to && L[i].indent == ind && (startsWith(L[i].text, "elif ") || startsWith(L[i].text, "else"))) {
+                    std::string h = L[i].text;
+                    end = i + 1;
+                    while (end < to && L[end].indent > L[i].indent) end++;
+                    if (startsWith(h, "else")) cond = "True";
+                    else cond = trim(h.substr(5, h.size() - 6));
+                    continue;
+                }
+                break;
+            }
             continue;
         }
-        if (t.size() >= 3 && (t[0].s == "renpy.music.play" || t[0].s == "renpy.sound.play") && t[1].s == "(") {
-            std::string args = l.substr(l.find('(') + 1);
-            std::string p = audioPath(args.substr(0, args.find_first_of(",)")));
-            if (!p.empty()) line(t[0].s == "renpy.music.play" ? "music " + p : "sound " + p + " 1");
+        if (head) {
+            unsupported("python block", tx);
+            i = end;
             continue;
         }
-        if (t.size() >= 2 && (t[0].s == "renpy.music.stop" || t[0].s == "renpy.sound.stop")) {
-            line(t[0].s == "renpy.music.stop" ? "music ~" : "sound ~");
-            continue;
-        }
-        unsupported("python", l);
+        if (!pythonLine(tx)) unsupported("python", tx);
+        i = end;
     }
 }
 
@@ -1877,6 +2179,7 @@ void Converter::stmt(Pickle& pk, int node, int nextNode) {
         forgetView();
         std::string name = pk.str(pk.attr(node, "name"));
         line("label " + name);
+        if (seenUsed_) line("gsetvar __seen_" + name + " = 1");
         st_.labels++;
         if (!pk.isNone(pk.attr(node, "parameters")) && pk.attr(node, "parameters") >= 0)
             unsupported("label parameters", name);
@@ -2026,6 +2329,8 @@ bool Converter::run(const std::string& gamePathIn, const std::string& outDir) {
         L.scr = scr + ".scr";
         srcFile_ = f->path;
         for (int n : pk->seq(stmts)) collectDefs(*pk, n);
+        for (size_t v = 0; v < pk->size() && !seenUsed_; v++)
+            if (pk->at((int)v).kind == py::STR && pk->at((int)v).s.find("seen_label(") != std::string::npos) seenUsed_ = true;
         if (!collectLabels(*pk, stmts, L.scr)) continue;  // definitions only (options, gui, screens)
         scrNames.insert(L.scr);
         L.pk = std::move(pk);
