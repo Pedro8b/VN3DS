@@ -25,7 +25,7 @@ with `left` / `right` / `center` positions, `with` transitions as fades, `play` 
 `define` / `default` of simple values, `persistent.*` as global variables, `[var]` in text.
 
 **Not yet:** `screen` and Python logic, ATL animations, layered images,
-WebP images and Opus audio (copied as is, VN3DS cannot show / play them yet), image resizing.
+image resizing.
 
 ## Русский
 
@@ -43,5 +43,4 @@ WebP images and Opus audio (copied as is, VN3DS cannot show / play them yet), im
 `persistent.*`, подстановку `[var]` в тексте.
 
 **Пока нет:** экранов `screen` и логики на Python, анимаций ATL,
-слоёных спрайтов, WebP и Opus (копируются как есть, VN3DS их пока не показывает и не играет),
-уменьшения картинок.
+слоёных спрайтов, уменьшения картинок.

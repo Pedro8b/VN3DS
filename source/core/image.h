@@ -1,4 +1,4 @@
-// Image decoding (PNG, JPEG, BMP, GIF, TGA, PSD via stb_image) and high quality
+// Image decoding (PNG, JPEG, BMP, GIF, TGA, PSD via stb_image; WebP via libwebp) and high quality
 // rescaling to the 3DS screen resolution.
 #pragma once
 #include <cstdint>

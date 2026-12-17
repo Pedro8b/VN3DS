@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install portlibs
-        run: dkp-pacman -Sy --noconfirm --needed 3ds-libvorbisidec 3ds-libogg 3ds-zlib 3ds-liblua51
+        run: dkp-pacman -Sy --noconfirm --needed 3ds-libvorbisidec 3ds-libogg 3ds-libopus 3ds-opusfile 3ds-zlib 3ds-liblua51
 
       - name: Install makerom and bannertool
         run: |

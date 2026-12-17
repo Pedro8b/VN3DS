@@ -1,5 +1,5 @@
 // Audio decoders. Every format is decoded to interleaved signed 16-bit PCM.
-// Supported: Ogg Vorbis, MP3, AAC (ADTS), WavPack, WAV (incl. ADPCM), FLAC.
+// Supported: Ogg Vorbis, Ogg Opus, MP3, AAC (ADTS), WavPack, WAV (incl. ADPCM), FLAC.
 // The format is detected from the file contents, not the extension, because
 // converted VNDS ports often keep ".ogg"/".mp3" names on files of another type.
 #pragma once

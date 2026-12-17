@@ -633,9 +633,7 @@ std::string Converter::assetOut(int cat, const std::string& lowerPath) {
     for (int n = 2; usedOut_.count(dir + cand); n++) cand = stripExt(rel) + "_" + std::to_string(n) + "." + fileExt(rel);
     usedOut_.insert(dir + cand);
     assets_[key] = cand;
-    std::string e = fileExt(rel);
-    if (e == "webp" || e == "avif") unsupported("image format not playable yet (needs conversion)", lowerPath);
-    if (e == "opus") unsupported("audio format not playable yet (needs conversion)", lowerPath);
+    if (fileExt(rel) == "avif") unsupported("AVIF image (VN3DS cannot show it)", lowerPath);
     return cand;
 }
 

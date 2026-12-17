@@ -25,9 +25,9 @@ is laid out, which formats its files are in and how big its pictures are, and yo
 |  |  |
 |---|---|
 | 📂 **Opens any VNDS layout** | Classic DS/Android folders and zips, Vita ports, Higurashi‑Vita, a novel packed in one `.zip`, `.legArchive` files, or any mix of these, all detected automatically |
-| 🔊 **Plays most audio formats** | Ogg Vorbis, MP3, AAC (ADTS, M4A/MP4, HE‑AAC), WavPack, WAV (PCM/ADPCM), FLAC. The format is detected from the file contents, not the extension |
+| 🔊 **Plays most audio formats** | Ogg Vorbis, Ogg Opus, MP3, AAC (ADTS, M4A/MP4, HE‑AAC), WavPack, WAV (PCM/ADPCM), FLAC. The format is detected from the file contents, not the extension |
 | 🧩 **Finds files by name** | If the script asks for `music/s04.mp3` and the novel ships `sound/music/s04.wv`, VN3DS plays it. File names are also matched case‑insensitively |
-| 🖼️ **Scales any image** | PNG, JPEG, BMP, GIF, TGA and PSD at any resolution. Images are scaled for the screen ahead of time with alpha‑aware filtering, and you can choose *Fit*, *Zoom* or *Stretch* |
+| 🖼️ **Scales any image** | PNG, JPEG, WebP, BMP, GIF, TGA and PSD at any resolution. Images are scaled for the screen ahead of time with alpha‑aware filtering, and you can choose *Fit*, *Zoom* or *Stretch* |
 | 🕶️ **Stereoscopic 3D** | The background sits behind the screen and the characters stand slightly in front of it. Move the 3D slider to turn it on |
 | 📱 **Four screen layouts** | The classic DS split, the same thing swapped, or a standard VN look with a text box over the picture on either screen |
 | 🌸 **Runs Higurashi natively** | Higurashi‑Vita `Scripts/*.txt` run on an embedded Lua 5.1, with chapter and TIPS navigation |
@@ -178,7 +178,7 @@ Restart from the beginning, and Exit to library.
 You need [devkitPro](https://devkitpro.org/wiki/Getting_Started) with devkitARM, libctru, citro2d and these portlibs:
 
 ```sh
-dkp-pacman -S 3ds-dev 3ds-libvorbisidec 3ds-libogg 3ds-zlib 3ds-liblua51
+dkp-pacman -S 3ds-dev 3ds-libvorbisidec 3ds-libogg 3ds-libopus 3ds-opusfile 3ds-zlib 3ds-liblua51
 make                  # → VN3DS.3dsx
 bash build.sh cia     # → VN3DS.3dsx + VN3DS.cia (needs makerom and bannertool on PATH)
 ```

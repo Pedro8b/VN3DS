@@ -25,9 +25,9 @@ VN3DS написан с нуля по мотивам [VNDS](https://github.com/B
 |  |  |
 |---|---|
 | 📂 **Любая структура VNDS** | Классические DS/Android-папки и zip, Vita-порты, Higurashi-Vita, новелла одним `.zip`, `.legArchive` и любая их смесь. Всё определяется автоматически |
-| 🔊 **Почти любой звук** | Ogg Vorbis, MP3, AAC (ADTS, M4A/MP4, HE-AAC), WavPack, WAV (PCM/ADPCM), FLAC. Формат определяется по содержимому файла, а не по расширению |
+| 🔊 **Почти любой звук** | Ogg Vorbis, Ogg Opus, MP3, AAC (ADTS, M4A/MP4, HE-AAC), WavPack, WAV (PCM/ADPCM), FLAC. Формат определяется по содержимому файла, а не по расширению |
 | 🧩 **Поиск файлов по имени** | Если скрипт просит `music/s04.mp3`, а в новелле лежит `sound/music/s04.wv`, сыграет он. Регистр букв не важен |
-| 🖼️ **Любые картинки** | PNG, JPEG, BMP, GIF, TGA, PSD в любом разрешении. Картинки заранее масштабируются под экран со сглаживанием и учётом прозрачности, режимы *Fit*, *Zoom* и *Stretch* |
+| 🖼️ **Любые картинки** | PNG, JPEG, WebP, BMP, GIF, TGA, PSD в любом разрешении. Картинки заранее масштабируются под экран со сглаживанием и учётом прозрачности, режимы *Fit*, *Zoom* и *Stretch* |
 | 🕶️ **Стерео-3D** | Фон уходит вглубь, персонажи стоят чуть ближе. Включается 3D-ползунком |
 | 📱 **Четыре расположения экранов** | Классика DS, то же наоборот, или как в обычной новелле: окошко текста поверх картинки на любом из экранов |
 | 🌸 **Родной Higurashi** | Скрипты Higurashi-Vita `Scripts/*.txt` исполняются встроенным Lua 5.1, есть переход по главам и TIPS |
@@ -178,7 +178,7 @@ Restart from the beginning и Exit to library.
 Нужен [devkitPro](https://devkitpro.org/wiki/Getting_Started) (devkitARM, libctru, citro2d) и такие портлибы:
 
 ```sh
-dkp-pacman -S 3ds-dev 3ds-libvorbisidec 3ds-libogg 3ds-zlib 3ds-liblua51
+dkp-pacman -S 3ds-dev 3ds-libvorbisidec 3ds-libogg 3ds-libopus 3ds-opusfile 3ds-zlib 3ds-liblua51
 make                  # → VN3DS.3dsx
 bash build.sh cia     # → VN3DS.3dsx + VN3DS.cia (нужны makerom и bannertool в PATH)
 ```

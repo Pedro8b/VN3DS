@@ -11,6 +11,7 @@
 #define STBI_NO_PIC
 #define STBI_NO_PNM
 #include "../third_party/stb_image.h"
+#include "../third_party/libwebp/src/webp/decode.h"
 
 namespace vn {
 
@@ -21,7 +22,49 @@ static int stbEof(void* u) {
     return s->tell() >= s->size();
 }
 
+static bool isWebp(Stream& s) {
+    uint8_t h[12];
+    int64_t pos = s.tell();
+    size_t n = s.read(h, sizeof h);
+    s.seek(pos, SEEK_SET);
+    return n == 12 && memcmp(h, "RIFF", 4) == 0 && memcmp(h + 8, "WEBP", 4) == 0;
+}
+
+static bool decodeWebp(Stream& s, Image& out) {
+    std::vector<uint8_t> buf;
+    const uint8_t* mem = s.data();
+    size_t len = (size_t)s.size();
+    if (!mem) {
+        if (!s.readAll(buf)) return false;
+        mem = buf.data();
+        len = buf.size();
+    }
+    WebPBitstreamFeatures f;
+    if (WebPGetFeatures(mem, len, &f) != VP8_STATUS_OK) {
+        logf(LOG_WARN, "webp: bad header");
+        return false;
+    }
+    out.w = f.width;
+    out.h = f.height;
+    out.rgba.resize((size_t)f.width * f.height * 4);
+    if (!WebPDecodeRGBAInto(mem, len, out.rgba.data(), out.rgba.size(), f.width * 4)) {
+        logf(LOG_WARN, "webp: decode failed");
+        out.rgba.clear();
+        return false;
+    }
+    out.hasAlpha = false;
+    if (f.has_alpha) {
+        for (size_t i = 3; i < out.rgba.size(); i += 4)
+            if (out.rgba[i] != 255) {
+                out.hasAlpha = true;
+                break;
+            }
+    }
+    return true;
+}
+
 bool decodeImage(Stream& s, Image& out) {
+    if (isWebp(s)) return decodeWebp(s, out);
     stbi_io_callbacks cb = {stbRead, stbSkip, stbEof};
     int w, h, comp;
     stbi_uc* px;
@@ -50,6 +93,13 @@ bool decodeImage(Stream& s, Image& out) {
 }
 
 bool imageInfo(Stream& s, int& w, int& h) {
+    if (isWebp(s)) {
+        uint8_t head[64];
+        int64_t pos = s.tell();
+        size_t n = s.read(head, sizeof head);
+        s.seek(pos, SEEK_SET);
+        return WebPGetInfo(head, n, &w, &h) != 0;
+    }
     stbi_io_callbacks cb = {stbRead, stbSkip, stbEof};
     int comp;
     int64_t pos = s.tell();
