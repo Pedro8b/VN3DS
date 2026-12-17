@@ -19,13 +19,21 @@ Pictures are scaled so the game fits 400x240 (backgrounds become JPEG, sprites P
 
 **Reads:** `.rpa` archives (RPA-2.0, 3.0, 3.2), `.rpy` source scripts (own parser, used when there is no `.rpyc`), compiled `.rpyc` scripts (both the RPC2 and the older single-blob format; tested on Ren'Py 8.2 output), loose files.
 
-**Converts:** dialogue and characters (`Character(...)`, say attributes), `scene` / `show` / `hide`
-with `left` / `right` / `center` positions, `with` transitions as fades, `play` / `stop` / `queue`,
-`voice`, `pause`, `menu` (with nested blocks), `jump`, `call` / `return` (8 levels deep),
-`if` / `elif` / `else` and `while` with `and` / `or` / `not` conditions, `$ x = ...` / `+=` / `-=`,
-`define` / `default` of simple values, `persistent.*` as global variables, `[var]` in text.
+**Converts:** dialogue and characters (`Character(...)`, say attributes, `[var]` in text),
+`scene` / `show` / `hide` with Ren'Py's attribute matching, positions from `at` lists, `transform`
+statements, `Transform(...)` and ATL blocks (where an animation ends, including `zoom`), `with`
+transitions as fades, `play` / `stop` / `queue` / `voice`, `pause`, `menu`, `jump`, `call` / `return`
+(8 levels deep), `if` / `elif` / `else` and `while`, `define` / `default`, `persistent.*` as globals,
+Python blocks with assignments, `+` / `-` / `*` by a constant, `and` / `or` / `not` / `in`, `if` and
+`while`, `renpy.random`, `renpy.seen_label`, `renpy.jump` / `call` / `say` / `pause`, and
+`call screen` with buttons (each button becomes a choice, its `Jump` / `Call` / `Return` /
+`SetVariable` actions run in that branch).
 
-**Not yet:** `screen` and Python logic, ATL animations, layered images.
+**Approximated:** animations become a still picture, `renpy.input` uses its default, screen
+buttons inside `if` / `for` are flattened, `show screen` overlays are not shown.
+
+**Not possible:** arbitrary Python (classes, functions, lists, string methods), screens with
+custom logic (minigames, inventories), layered images, Live2D, video.
 
 ## Русский
 
@@ -38,10 +46,14 @@ with `left` / `right` / `center` positions, `with` transitions as fades, `play` 
 
 **Читает:** архивы `.rpa` (RPA-2.0, 3.0, 3.2), исходники `.rpy` (свой парсер, если нет `.rpyc`), скомпилированные `.rpyc` (формат RPC2 и старый, проверено на файлах Ren'Py 8.2), обычные файлы.
 
-**Переводит:** реплики и персонажей, `scene` / `show` / `hide` с позициями `left` / `right` / `center`,
-переходы `with` как затемнения, музыку и звуки, `pause`, `menu`, `jump`, `call` / `return`,
-`if` / `elif` / `else` и `while` с `and` / `or` / `not`, простые `$`-присваивания, `define` / `default`,
-`persistent.*`, подстановку `[var]` в тексте.
+**Переводит:** реплики и персонажей, `scene` / `show` / `hide`, позиции из `at`, `transform`,
+`Transform(...)` и ATL (конечная точка анимации, `zoom`), переходы `with`, музыку и звуки, `pause`,
+`menu`, `jump`, `call` / `return`, `if` / `elif` / `else`, `while`, `define` / `default`, `persistent.*`,
+блоки Python с присваиваниями, арифметикой, условиями и `renpy.*`-вызовами, и `call screen` с кнопками
+(каждая кнопка становится вариантом выбора).
 
-**Пока нет:** экранов `screen` и логики на Python, анимаций ATL,
-слоёных спрайтов.
+**Упрощает:** анимации становятся статичной картинкой, `renpy.input` берёт значение по умолчанию,
+кнопки внутри `if` / `for` на экранах показываются все, оверлеи `show screen` не показываются.
+
+**Невозможно:** произвольный Python (классы, функции, списки, методы строк), экраны со своей
+логикой (мини-игры, инвентарь), слоёные спрайты, Live2D, видео.

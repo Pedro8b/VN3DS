@@ -201,6 +201,16 @@ struct Sprite {
     int x = 0, y = 0;
 };
 
+// A screen reduced to its buttons, for "call screen": each becomes a choice.
+struct ScreenButton {
+    std::string label, action;
+};
+struct ScreenDef {
+    std::vector<ScreenButton> buttons;
+    std::vector<std::string> uses;  // "use other_screen"
+    bool approximate = false;       // loops / conditions were flattened
+};
+
 struct PyLine {
     int indent;
     std::string text;
@@ -331,6 +341,11 @@ private:
     std::map<std::string, int> slots_;                       // tag -> runtime slot
     std::map<std::string, Place> spritePlace_;               // tag -> last placement
     std::map<std::string, AtlInfo> transforms_;              // user transforms by name
+    std::map<std::string, ScreenDef> screens_;
+    void screenFromNode(Pickle& pk, int n, ScreenDef& d, int depth);
+    void screenFromText(const std::string& src, ScreenDef& d);
+    bool callScreen(const std::string& name);
+    bool screenAction(const std::string& action);
     void atlFromValue(Pickle& pk, int v, AtlInfo& out);
     void atlFromNode(Pickle& pk, int node, AtlInfo& out, int depth);
     void applyAtl(Place& p, const AtlInfo& a, int depth);
@@ -691,6 +706,18 @@ void Converter::collectDefs(Pickle& pk, int node) {
                 (void)before;
             }
         }
+    } else if (k == "Screen") {
+        int sl = pk.attr(node, "screen");
+        ScreenDef d;
+        std::string name;
+        if (sl >= 0 && pk.kind(sl) == py::OBJECT) {
+            name = pk.str(pk.attr(sl, "name"));
+            screenFromNode(pk, sl, d, 0);
+        } else {
+            name = pk.str(pk.attr(node, "name"));
+            screenFromText(pk.str(pk.attr(node, "source")), d);
+        }
+        if (!name.empty()) screens_[name] = d;
     } else if (k == "Transform") {
         AtlInfo a;
         atlFromValue(pk, pk.attr(node, "atl"), a);
@@ -1198,6 +1225,286 @@ void Converter::applyAt(Place& p, const std::string& exprIn, int depth) {
         return;
     }
     unsupported("position transform (ignored)", e);
+}
+
+// ---------------------------------------------------------------- screens
+
+// Text for an image button: alt text, or a readable form of its picture name.
+static std::string buttonLabelFromImage(const std::string& expr) {
+    std::string s;
+    if (!firstString(expr, s)) s = expr;
+    s = stripExt(baseName(s));
+    for (auto& c : s)
+        if (c == '_' || c == '%') c = ' ';
+    // "map_park_%s" / "park idle" -> "park"
+    for (const char* suf : {" idle", " hover", " insensitive", " selected", " s"})
+        if (endsWith(s, suf)) s.resize(s.size() - strlen(suf));
+    return trim(s);
+}
+
+void Converter::screenFromNode(Pickle& pk, int n, ScreenDef& d, int depth) {
+    if (depth > 64 || pk.kind(n) != py::OBJECT) return;
+    std::string k = pk.shortName(n);
+    if (k == "SLDisplayable") {
+        std::string nm = pk.str(pk.attr(n, "name"));
+        if (nm == "textbutton" || nm == "imagebutton" || nm == "button" || nm == "hotspot" || nm == "hotbar") {
+            ScreenButton b;
+            std::string alt, image;
+            for (int kv : pk.seq(pk.attr(n, "keyword"))) {
+                std::string key = pk.str(pk.item(kv, 0)), val = trim(pk.str(pk.item(kv, 1)));
+                if (key == "action" || key == "clicked") b.action = val;
+                else if (key == "alt") alt = val;
+                else if (key == "idle" || key == "auto" || key == "ground") image = val;
+            }
+            if (nm == "textbutton") {
+                std::string t = pk.str(pk.item(pk.attr(n, "positional"), 0));
+                literalString(t, b.label);  // computed labels (loops) are dropped below
+            } else if (nm == "imagebutton" && image.empty()) {
+                image = pk.str(pk.item(pk.attr(n, "positional"), 0));
+            }
+            if (b.label.empty() && !alt.empty() && !literalString(alt, b.label)) b.label = alt;
+            if (b.label.empty() && nm == "button") {
+                // first text child
+                for (int c : pk.seq(pk.attr(n, "children")))
+                    if (pk.str(pk.attr(c, "name")) == "text" && literalString(pk.str(pk.item(pk.attr(c, "positional"), 0)), b.label))
+                        break;
+            }
+            if (b.label.empty() && !image.empty()) b.label = buttonLabelFromImage(image);
+            if (!b.action.empty() && !b.label.empty()) d.buttons.push_back(b);
+            else if (!b.action.empty()) d.approximate = true;
+        }
+        for (int c : pk.seq(pk.attr(n, "children"))) screenFromNode(pk, c, d, depth + 1);
+    } else if (k == "SLIf" || k == "SLShowIf") {
+        d.approximate = true;
+        for (int e : pk.seq(pk.attr(n, "entries"))) screenFromNode(pk, pk.item(e, 1), d, depth + 1);
+    } else if (k == "SLFor") {
+        d.approximate = true;
+        screenFromNode(pk, pk.attr(n, "block"), d, depth + 1);
+    } else if (k == "SLUse") {
+        d.uses.push_back(pk.str(pk.attr(n, "target")));
+    } else if (k == "SLScreen" || k == "SLBlock" || k == "SLDefault") {
+        for (int c : pk.seq(pk.attr(n, "children"))) screenFromNode(pk, c, d, depth + 1);
+    }
+}
+
+// Screen language source (.rpy): button lines and the "action" that belongs to them.
+void Converter::screenFromText(const std::string& src, ScreenDef& d) {
+    std::vector<std::pair<int, std::string>> L;
+    for (auto& raw : split(src, '\n')) {
+        std::string t = trim(raw);
+        if (t.empty() || t[0] == '#') continue;
+        L.push_back(std::make_pair((int)raw.find_first_not_of(" \t"), t));
+    }
+    for (size_t i = 0; i < L.size(); i++) {
+        std::string t = L[i].second;
+        if (!t.empty() && t.back() == ':') t.pop_back();
+        auto tk = lex(t);
+        if (tk.empty()) continue;
+        const std::string& w = tk[0].s;
+        if (w == "for" || w == "if" || w == "elif" || w == "else" || w == "showif") d.approximate = true;
+        if (w == "use" && tk.size() >= 2) d.uses.push_back(tk[1].s);
+        if (w != "textbutton" && w != "imagebutton" && w != "button" && w != "hotspot") continue;
+        ScreenButton b;
+        std::string image, alt;
+        // properties on this line and on deeper lines
+        std::string props = t.substr(w.size());
+        for (size_t j = i + 1; j < L.size() && L[j].first > L[i].first; j++) props += " " + L[j].second;
+        auto pt = lex(props);
+        if (w == "textbutton" && !pt.empty()) {
+            if (pt[0].t == Tok::STR) b.label = pt[0].s;
+            else if (pt.size() >= 3 && pt[0].s == "_" && pt[2].t == Tok::STR) b.label = pt[2].s;
+        }
+        if (w == "imagebutton" && !pt.empty() && pt[0].t == Tok::STR) image = pt[0].s;
+        // keyword values run until the next known keyword
+        static const char* kws[] = {"action", "alt", "idle", "hover", "auto", "xpos", "ypos", "xalign", "yalign",
+                                    "pos", "align", "style", "focus_mask", "sensitive", "hovered", "unhovered",
+                                    "selected", "text_style", "xysize", "background", "at", "padding", "clicked",
+                                    "insensitive", "selected_idle", "selected_hover", "keysym", "tooltip"};
+        size_t p = 0;
+        while (p < pt.size()) {
+            std::string key = pt[p].t == Tok::NAME ? pt[p].s : "";
+            bool known = false;
+            for (const char* k2 : kws)
+                if (key == k2) known = true;
+            if (!known) {
+                p++;
+                continue;
+            }
+            size_t q = p + 1;
+            int depth = 0;
+            std::string val;
+            for (; q < pt.size(); q++) {
+                if (pt[q].s == "(" || pt[q].s == "[") depth++;
+                if (pt[q].s == ")" || pt[q].s == "]") depth--;
+                bool stop = false;
+                if (depth == 0 && pt[q].t == Tok::NAME)
+                    for (const char* k2 : kws)
+                        if (pt[q].s == k2) stop = true;
+                if (stop) break;
+                val += pt[q].t == Tok::STR ? "\"" + pt[q].s + "\"" : pt[q].s;
+            }
+            if (key == "action" || key == "clicked") b.action = val;
+            else if (key == "alt") alt = val;
+            else if ((key == "idle" || key == "auto") && image.empty()) image = val;
+            p = q;
+        }
+        if (b.label.empty() && !alt.empty()) literalString(alt, b.label);
+        if (b.label.empty() && w == "button") {
+            for (size_t j = i + 1; j < L.size() && L[j].first > L[i].first; j++) {
+                auto ct = lex(L[j].second);
+                if (ct.size() >= 2 && ct[0].s == "text" && ct[1].t == Tok::STR) {
+                    b.label = ct[1].s;
+                    break;
+                }
+            }
+        }
+        if (b.label.empty() && !image.empty()) b.label = buttonLabelFromImage(image);
+        if (!b.action.empty() && !b.label.empty()) d.buttons.push_back(b);
+        else if (!b.action.empty()) d.approximate = true;
+    }
+}
+
+// One screen action (or a list of them). Returns false if nothing could be done.
+bool Converter::screenAction(const std::string& actionIn) {
+    std::string a = trim(actionIn);
+    if (a.size() >= 2 && a.front() == '[' && a.back() == ']') {
+        // split the list at top-level commas
+        std::string inner = a.substr(1, a.size() - 2), cur;
+        int depth = 0;
+        bool any = false;
+        bool inStr = false;
+        char q = 0;
+        for (char c : inner) {
+            if (inStr) {
+                cur.push_back(c);
+                if (c == q) inStr = false;
+                continue;
+            }
+            if (c == '"' || c == '\'') inStr = true, q = c;
+            if (c == '(' || c == '[') depth++;
+            if (c == ')' || c == ']') depth--;
+            if (c == ',' && depth == 0) {
+                any |= screenAction(cur);
+                cur.clear();
+                continue;
+            }
+            cur.push_back(c);
+        }
+        if (!trim(cur).empty()) any |= screenAction(cur);
+        return any;
+    }
+    auto t = lex(a);
+    if (t.empty()) return false;
+    const std::string& f = t[0].s;
+    std::string arg0 = t.size() >= 3 && t[2].t == Tok::STR ? t[2].s : "";
+    if (f == "Jump" && !arg0.empty()) {
+        jumpTo(arg0);
+        return true;
+    }
+    if (f == "Call" && !arg0.empty()) {
+        callLabel(arg0);
+        return true;
+    }
+    if (f == "Return") {
+        std::string v = "1";
+        if (t.size() >= 3 && t[2].s != ")") {
+            size_t i = 2;
+            pre_.clear();
+            std::string out;
+            if (valueSum(t, i, out)) {
+                for (auto& p : pre_) line(p);
+                v = out;
+            } else {
+                unsupported("screen Return value", a);
+            }
+        }
+        line("setvar _return = " + v);
+        return true;
+    }
+    if ((f == "SetVariable" || f == "SetField" || f == "ToggleVariable") && t.size() >= 4) {
+        size_t i = 2;
+        std::string target;
+        if (f == "SetField") {
+            // SetField(persistent, "x", v)
+            std::string obj = t[2].s;
+            if (t.size() < 6 || t[4].t != Tok::STR) return false;
+            target = obj + "." + t[4].s;
+            i = 6;
+        } else {
+            if (t[2].t != Tok::STR) return false;
+            target = t[2].s;
+            i = 4;
+        }
+        if (f == "ToggleVariable") return assignment(target + " = not " + target);
+        std::string rhs;
+        int depth = 0;
+        for (; i < t.size(); i++) {
+            if (t[i].s == "(") depth++;
+            if (t[i].s == ")") {
+                if (depth == 0) break;
+                depth--;
+            }
+            rhs += t[i].t == Tok::STR ? "\"" + t[i].s + "\"" : t[i].s;
+            rhs += " ";
+        }
+        if (assignment(target + " = " + rhs)) return true;
+        unsupported("screen action", a);
+        return false;
+    }
+    if (f == "NullAction" || f == "Hide" || f == "Show" || f == "Notify" || f == "With" || f == "Play" || f == "Stop" ||
+        f == "SetScreenVariable" || f == "ToggleScreenVariable" || f == "Preference" || f == "ShowMenu")
+        return true;
+    unsupported("screen action", a);
+    return false;
+}
+
+static bool standardScreen(const std::string& n) {
+    static const char* names[] = {"say", "input", "choice", "quick_menu", "navigation", "main_menu", "game_menu",
+                                  "about", "help", "keyboard_help", "mouse_help", "gamepad_help", "save", "load",
+                                  "file_slots", "preferences", "history", "confirm", "skip_indicator", "notify",
+                                  "nvl", "nvl_dialogue", "bubble", "ctc", "yesno_prompt"};
+    for (const char* x : names)
+        if (n == x) return true;
+    return false;
+}
+
+// call screen: the buttons become a VNDS choice, their actions run in the branches.
+bool Converter::callScreen(const std::string& name) {
+    auto it = screens_.find(name);
+    if (it == screens_.end()) {
+        unsupported("call screen (not found)", name);
+        return false;
+    }
+    ScreenDef d = it->second;
+    for (size_t u = 0; u < d.uses.size() && u < 16; u++) {
+        auto o = screens_.find(d.uses[u]);
+        if (o == screens_.end()) continue;
+        d.buttons.insert(d.buttons.end(), o->second.buttons.begin(), o->second.buttons.end());
+        d.uses.insert(d.uses.end(), o->second.uses.begin(), o->second.uses.end());
+        d.approximate |= o->second.approximate;
+    }
+    if (d.buttons.empty()) {
+        unsupported("call screen without buttons", name);
+        return false;
+    }
+    if (d.approximate) unsupported("call screen (conditions / loops flattened)", name);
+    flushVisuals(0);
+    std::string c;
+    for (auto& b : d.buttons) {
+        std::string o = convertText(b.label);
+        std::replace(o.begin(), o.end(), '|', '/');
+        c += (c.empty() ? "" : "|") + o;
+    }
+    line("choice " + c);
+    std::string mv = strf("__m%d", ++counter_);
+    line("setvar " + mv + " = selected");
+    for (size_t i = 0; i < d.buttons.size(); i++) {
+        line(strf("if %s == %d", mv.c_str(), (int)i + 1));
+        screenAction(d.buttons[i].action);
+        line("fi");
+    }
+    forgetView();
+    return true;
 }
 
 // ---------------------------------------------------------------- visuals
@@ -1923,6 +2230,11 @@ bool Converter::assignment(const std::string& l) {
     pre_.clear();
     gCond.clear();
     std::vector<Tok> rhs(t.begin() + 2, t.end());
+    if (op == "=" && rhs.size() >= 4 && rhs[0].s == "renpy.call_screen" && rhs[2].t == Tok::STR) {
+        callScreen(rhs[2].s);
+        line(strf("%s %s = _return", cmd, v.c_str()));
+        return true;
+    }
     // name = renpy.input(...): no keyboard in VNDS scripts, use the default
     if (op == "=" && !rhs.empty() && rhs[0].s == "renpy.input") {
         std::string def = "Player";
@@ -2008,6 +2320,11 @@ bool Converter::pythonLine(const std::string& l) {
         else callLabel(t[2].s);
         return true;
     }
+    if (t.size() >= 4 && f == "renpy.call_screen" && t[1].s == "(" && t[2].t == Tok::STR) {
+        callScreen(t[2].s);
+        return true;
+    }
+    if (t.size() >= 4 && (f == "renpy.show_screen" || f == "renpy.hide_screen")) return true;
     if (t.size() >= 3 && f == "renpy.with_statement" && t[1].s == "(") {
         flushVisuals(transitionFrames(l.substr(l.find('(') + 1, l.rfind(')') - l.find('(') - 1)));
         return true;
@@ -2166,6 +2483,15 @@ void Converter::userStatement(Pickle& pk, int node) {
         return;
     }
     if (w == "window" || w == "nvl" || w == "rpy" || w == "translate") return;
+    if ((w == "call" || w == "show" || w == "hide") && t.size() >= 3 && t[1].s == "screen") {
+        std::string name = t[2].s;
+        if (w == "call") {
+            callScreen(name);
+        } else if (w == "show" && !standardScreen(name)) {
+            unsupported("show screen (overlay not shown)", name);
+        }
+        return;
+    }
     unsupported("statement", l);
 }
 

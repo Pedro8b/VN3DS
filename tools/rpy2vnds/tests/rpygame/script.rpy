@@ -16,6 +16,13 @@ transform slide:
     xalign 0.0
     linear 1.0 xalign 1.0
 
+screen town_map():
+    modal True
+    imagebutton auto "map_park_%s.png" action Jump("bad_end")
+    textbutton _("Stay home"):
+        xalign 0.5
+        action [SetVariable("score", 1), Return("home")]
+
 label start:
     scene bg room with fade
     play music theme fadein 1.0
@@ -66,6 +73,9 @@ label start:
     show eileen happy:
         xpos 100 ypos 0.5 xanchor 0 yanchor 0.0
     "Moved."
+    call screen town_map
+    if _return == "home":
+        "Home, score [score]."
     hide eileen
     "The end."
     return

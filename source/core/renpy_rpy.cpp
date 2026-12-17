@@ -725,6 +725,15 @@ private:
                 return out;
             }
             int n = node(cls, l.line);
+            if (w == "screen") {
+                std::string name;
+                sc.name(name);
+                pk_.setAttr(n, "name", pk_.mkStr(name));
+                pk_.setAttr(n, "source", pk_.mkStr(raw(cf, ct)));
+                int init = node("Init", l.line);
+                pk_.setAttr(init, "block", pk_.mkSeq(py::LIST, {n}));
+                n = init;
+            }
             if (w == "transform") {
                 std::string name;
                 sc.name(name);
