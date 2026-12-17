@@ -167,7 +167,9 @@ Restart from the beginning и Exit to library.
   `setvar`/`gsetvar`, вложенные `if`/`fi`, `jump` в файл и на метку, `label`/`goto`, `delay`, `random`, `cleartext`, `endscript`),
   подстановка `$var` и `{$var}`, кодировки UTF-8 (с BOM и без) и UTF-16. Неизвестные команды пропускаются и пишутся в лог.
 - **Higurashi-Vita**: `OutputLine`, `DrawScene`, `DrawBustshot`, `DrawSprite`, `FadeBustshot`, `DrawFilm`, `ShakeScreen`,
-  `PlayBGM`/`PlaySE`/`PlayVoice`, флаги, `CallScript` и многое другое на настоящих корутинах Lua 5.1.
+  `PlayBGM`/`PlaySE`/`PlayVoice`, флаги, выборы (`Select` + `LoadValueFromLocalWork(SelectResult)`), `CallScript` и многое
+  другое на настоящих корутинах Lua 5.1. Функции движка, которых VN3DS пока не знает, ничего не делают и пишутся в лог
+  с именем скрипта и строкой.
 - **Скрипты, сконвертированные из Ren'Py**, чистятся при показе: escape-последовательности, теги `{i}`/`{b}`/`{color}`/`{w}`,
   кавычки вокруг реплик, говорящие в виде `Имя: "…"` и протёкшие `label`.
 

@@ -22,7 +22,7 @@ public:
     State run(bool fast = false) override;
     State state() const override { return state_; }
     void advance() override;
-    void choose(int) override {}
+    void choose(int index) override;
     void tickDelay(int frames) override;
     void cancelDelay() override;
     void resume() override;
@@ -52,6 +52,8 @@ public:
     int lStop(lua_State* L, int kind, bool fade);
     int lFlag(lua_State* L, bool global, bool set);
     int lLoadScriptChunk(lua_State* L);
+    int lSelect(lua_State* L);
+    int lLoadValue(lua_State* L);
 
 private:
     bool loadScript(const std::string& name);
@@ -64,6 +66,7 @@ private:
     bool quick() const { return fast_ || replaying_; }
     void parsePreset();
     void appendText(const std::string& s);
+    void finishReplay();
 
     Novel& novel_;
     ScriptHost& host_;
@@ -91,6 +94,11 @@ private:
     std::string replayBgm_[8];
     bool replayBgmSet_[8] = {false};
     std::vector<std::pair<bool, std::string>> page_;  // (inline?, text) since last ClearMessage
+
+    // choices made in the current script (0-based), kept in saves so a replay
+    // takes the same branches; replayChoices_ is consumed while replaying
+    std::vector<int> choiceLog_, replayChoices_;
+    size_t replayChoicePos_ = 0;
 };
 
 }  // namespace vn

@@ -168,7 +168,8 @@ Restart from the beginning, and Exit to library.
   `choice`, `setvar`/`gsetvar`, `if`/`fi` (nested), `jump` to a file and label, `label`/`goto`, `delay`, `random`, `cleartext`, `endscript`),
   `$var` / `{$var}` substitution, and scripts in UTF‑8 (with or without a BOM) or UTF‑16. Unknown commands are skipped and written to the log.
 - **Higurashi‑Vita**: `OutputLine`, `DrawScene`, `DrawBustshot`, `DrawSprite`, `FadeBustshot`, `DrawFilm`, `ShakeScreen`, `PlayBGM`/`PlaySE`/`PlayVoice`,
-  flags, `CallScript`, and more, all running on real Lua 5.1 coroutines.
+  flags, choices (`Select` + `LoadValueFromLocalWork(SelectResult)`), `CallScript`, and more, all running on real Lua 5.1
+  coroutines. Engine functions VN3DS doesn't implement yet do nothing and are written to the log with the script and line.
 - **Scripts converted from Ren'Py** are cleaned up when shown: escape sequences, `{i}`/`{b}`/`{color}`/`{w}` tags,
   quotes around every line, `Name: "…"` speakers, and leaked `label` statements.
 
