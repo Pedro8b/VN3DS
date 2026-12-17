@@ -1,0 +1,12 @@
+Eileen: Hello, this line spans two lines.
+Eileen: Now I'm sad. 50% off, bold.
+Checking 5.
+First monologue paragraph.
+Second monologue paragraph.
+Eileen: Pick one.
+Score is 10.
+b=7 yes Kim
+d=1 ok=1
+Moved.
+Home, score 1.
+The end.

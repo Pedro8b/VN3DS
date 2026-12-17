@@ -12,9 +12,11 @@ include $(DEVKITARM)/3ds_rules
 
 TARGET      := VN3DS
 BUILD       := build
-SOURCES     := source/core source/ctr source/third_party/faad2 source/third_party/wavpack
+WEBP        := source/third_party/libwebp/src
+SOURCES     := source/core source/ctr source/third_party/faad2 source/third_party/wavpack \
+               $(WEBP)/dec $(WEBP)/dsp $(WEBP)/utils
 DATA        := data
-INCLUDES    := source/third_party/faad2 source/third_party/wavpack
+INCLUDES    := source/third_party/faad2 source/third_party/wavpack source/third_party/libwebp
 GRAPHICS    :=
 GFXBUILD    := $(BUILD)
 ROMFS       := romfs
@@ -38,12 +40,12 @@ LIBDEFS  := -DHAVE_INTTYPES_H=1 -DHAVE_MEMCPY=1 -DHAVE_STRING_H=1 -DHAVE_STRINGS
 
 CFLAGS   := -g -Wall -O2 -mword-relocations -ffunction-sections $(ARCH) $(LIBDEFS) \
             -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable
-CFLAGS   += $(INCLUDE) -D__3DS__ '-DAPP_VERSION="$(APP_VERSION)"'
+CFLAGS   += $(INCLUDE) -I$(PORTLIBS)/include/opus -D__3DS__ '-DAPP_VERSION="$(APP_VERSION)"'
 CXXFLAGS := $(CFLAGS) -std=gnu++17 -fno-rtti -fno-exceptions
 ASFLAGS  := -g $(ARCH)
 LDFLAGS   = -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS     := -lcitro2d -lcitro3d -lctru -lvorbisidec -logg -llua5.1 -lz -lm
+LIBS     := -lcitro2d -lcitro3d -lctru -lopusfile -lopus -lvorbisidec -logg -llua5.1 -lz -lm
 LIBDIRS  := $(PORTLIBS) $(CTRULIB)
 
 #---------------------------------------------------------------------------------

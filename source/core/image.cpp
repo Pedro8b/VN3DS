@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -11,6 +12,25 @@
 #define STBI_NO_PIC
 #define STBI_NO_PNM
 #include "../third_party/stb_image.h"
+#include "../third_party/libwebp/src/webp/decode.h"
+
+#include <zlib.h>
+
+// PNG compression through zlib: smaller files than stb's own deflate.
+static unsigned char* vnZlibCompress(unsigned char* data, int len, int* outLen, int quality) {
+    uLongf n = compressBound((uLong)len);
+    unsigned char* buf = (unsigned char*)malloc(n);
+    if (!buf || compress2(buf, &n, data, (uLong)len, quality > 9 ? 9 : 6) != Z_OK) {
+        free(buf);
+        return nullptr;
+    }
+    *outLen = (int)n;
+    return buf;
+}
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#define STBI_WRITE_NO_STDIO
+#define STBIW_ZLIB_COMPRESS vnZlibCompress
+#include "../third_party/stb_image_write.h"
 
 namespace vn {
 
@@ -21,7 +41,49 @@ static int stbEof(void* u) {
     return s->tell() >= s->size();
 }
 
+static bool isWebp(Stream& s) {
+    uint8_t h[12];
+    int64_t pos = s.tell();
+    size_t n = s.read(h, sizeof h);
+    s.seek(pos, SEEK_SET);
+    return n == 12 && memcmp(h, "RIFF", 4) == 0 && memcmp(h + 8, "WEBP", 4) == 0;
+}
+
+static bool decodeWebp(Stream& s, Image& out) {
+    std::vector<uint8_t> buf;
+    const uint8_t* mem = s.data();
+    size_t len = (size_t)s.size();
+    if (!mem) {
+        if (!s.readAll(buf)) return false;
+        mem = buf.data();
+        len = buf.size();
+    }
+    WebPBitstreamFeatures f;
+    if (WebPGetFeatures(mem, len, &f) != VP8_STATUS_OK) {
+        logf(LOG_WARN, "webp: bad header");
+        return false;
+    }
+    out.w = f.width;
+    out.h = f.height;
+    out.rgba.resize((size_t)f.width * f.height * 4);
+    if (!WebPDecodeRGBAInto(mem, len, out.rgba.data(), out.rgba.size(), f.width * 4)) {
+        logf(LOG_WARN, "webp: decode failed");
+        out.rgba.clear();
+        return false;
+    }
+    out.hasAlpha = false;
+    if (f.has_alpha) {
+        for (size_t i = 3; i < out.rgba.size(); i += 4)
+            if (out.rgba[i] != 255) {
+                out.hasAlpha = true;
+                break;
+            }
+    }
+    return true;
+}
+
 bool decodeImage(Stream& s, Image& out) {
+    if (isWebp(s)) return decodeWebp(s, out);
     stbi_io_callbacks cb = {stbRead, stbSkip, stbEof};
     int w, h, comp;
     stbi_uc* px;
@@ -50,6 +112,13 @@ bool decodeImage(Stream& s, Image& out) {
 }
 
 bool imageInfo(Stream& s, int& w, int& h) {
+    if (isWebp(s)) {
+        uint8_t head[64];
+        int64_t pos = s.tell();
+        size_t n = s.read(head, sizeof head);
+        s.seek(pos, SEEK_SET);
+        return WebPGetInfo(head, n, &w, &h) != 0;
+    }
     stbi_io_callbacks cb = {stbRead, stbSkip, stbEof};
     int comp;
     int64_t pos = s.tell();
@@ -156,6 +225,26 @@ Image scaleImage(const Image& src, int dw, int dh) {
         }
     }
     return out;
+}
+
+static void appendBytes(void* ctx, void* data, int size) {
+    std::vector<uint8_t>* v = (std::vector<uint8_t>*)ctx;
+    v->insert(v->end(), (uint8_t*)data, (uint8_t*)data + size);
+}
+
+bool encodePng(const Image& img, std::vector<uint8_t>& out) {
+    out.clear();
+    if (img.w <= 0 || img.h <= 0) return false;
+    if (img.hasAlpha) return stbi_write_png_to_func(appendBytes, &out, img.w, img.h, 4, img.rgba.data(), img.w * 4) != 0;
+    std::vector<uint8_t> rgb((size_t)img.w * img.h * 3);
+    for (size_t i = 0, n = (size_t)img.w * img.h; i < n; i++) memcpy(&rgb[i * 3], &img.rgba[i * 4], 3);
+    return stbi_write_png_to_func(appendBytes, &out, img.w, img.h, 3, rgb.data(), img.w * 3) != 0;
+}
+
+bool encodeJpeg(const Image& img, int quality, std::vector<uint8_t>& out) {
+    out.clear();
+    if (img.w <= 0 || img.h <= 0) return false;
+    return stbi_write_jpg_to_func(appendBytes, &out, img.w, img.h, 4, img.rgba.data(), quality) != 0;
 }
 
 }  // namespace vn

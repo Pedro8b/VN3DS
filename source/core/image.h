@@ -1,4 +1,4 @@
-// Image decoding (PNG, JPEG, BMP, GIF, TGA, PSD via stb_image) and high quality
+// Image decoding (PNG, JPEG, BMP, GIF, TGA, PSD via stb_image; WebP via libwebp) and high quality
 // rescaling to the 3DS screen resolution.
 #pragma once
 #include <cstdint>
@@ -19,5 +19,8 @@ bool decodeImage(Stream& s, Image& out);
 bool imageInfo(Stream& s, int& w, int& h);
 // Area-average downscale / bilinear upscale, alpha-weighted (no dark halos).
 Image scaleImage(const Image& src, int dw, int dh);
+// Encodes to PNG (keeps alpha) or JPEG (quality 1..100, alpha dropped).
+bool encodePng(const Image& img, std::vector<uint8_t>& out);
+bool encodeJpeg(const Image& img, int quality, std::vector<uint8_t>& out);
 
 }  // namespace vn
