@@ -104,14 +104,22 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    if (argc != 3) {
-        fprintf(stderr, "usage: rpy2vnds <renpy game folder> <output folder>\n"
+    RenpyImportOptions opt;
+    std::vector<char*> pos;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--full-size")) opt.maxWidth = opt.maxHeight = 0;
+        else if (!strcmp(argv[i], "--size") && i + 1 < argc && sscanf(argv[i + 1], "%dx%d", &opt.maxWidth, &opt.maxHeight) == 2) i++;
+        else pos.push_back(argv[i]);
+    }
+    if (pos.size() != 2) {
+        fprintf(stderr, "usage: rpy2vnds [--size WxH | --full-size] <renpy game folder> <output folder>\n"
+                        "       (pictures are scaled to fit 400x240 by default)\n"
                         "       rpy2vnds --list <archive.rpa>\n"
                         "       rpy2vnds --dump <script.rpyc> [n]\n");
         return 2;
     }
     RenpyImportStats st;
-    bool ok = importRenpy(argv[1], argv[2], st, progress, nullptr);
+    bool ok = importRenpy(pos[0], pos[1], st, opt, progress, nullptr);
     fprintf(stderr, "\n");
     if (!ok) {
         fprintf(stderr, "error: %s\n", st.error.c_str());
@@ -120,6 +128,6 @@ int main(int argc, char** argv) {
     printf("'%s' %dx%d: %d scripts -> %d .scr, %d labels, %d lines, %d menus, %d images, %d sounds, %d skipped\n",
            st.title.c_str(), st.width, st.height, st.scripts, st.scrFiles, st.labels, st.says, st.menus, st.images,
            st.sounds, st.unsupported);
-    printf("details: %s/renpy_import.txt\n", argv[2]);
+    printf("details: %s/renpy_import.txt\n", pos[1]);
     return 0;
 }

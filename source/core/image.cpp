@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -12,6 +13,24 @@
 #define STBI_NO_PNM
 #include "../third_party/stb_image.h"
 #include "../third_party/libwebp/src/webp/decode.h"
+
+#include <zlib.h>
+
+// PNG compression through zlib: smaller files than stb's own deflate.
+static unsigned char* vnZlibCompress(unsigned char* data, int len, int* outLen, int quality) {
+    uLongf n = compressBound((uLong)len);
+    unsigned char* buf = (unsigned char*)malloc(n);
+    if (!buf || compress2(buf, &n, data, (uLong)len, quality > 9 ? 9 : 6) != Z_OK) {
+        free(buf);
+        return nullptr;
+    }
+    *outLen = (int)n;
+    return buf;
+}
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#define STBI_WRITE_NO_STDIO
+#define STBIW_ZLIB_COMPRESS vnZlibCompress
+#include "../third_party/stb_image_write.h"
 
 namespace vn {
 
@@ -206,6 +225,26 @@ Image scaleImage(const Image& src, int dw, int dh) {
         }
     }
     return out;
+}
+
+static void appendBytes(void* ctx, void* data, int size) {
+    std::vector<uint8_t>* v = (std::vector<uint8_t>*)ctx;
+    v->insert(v->end(), (uint8_t*)data, (uint8_t*)data + size);
+}
+
+bool encodePng(const Image& img, std::vector<uint8_t>& out) {
+    out.clear();
+    if (img.w <= 0 || img.h <= 0) return false;
+    if (img.hasAlpha) return stbi_write_png_to_func(appendBytes, &out, img.w, img.h, 4, img.rgba.data(), img.w * 4) != 0;
+    std::vector<uint8_t> rgb((size_t)img.w * img.h * 3);
+    for (size_t i = 0, n = (size_t)img.w * img.h; i < n; i++) memcpy(&rgb[i * 3], &img.rgba[i * 4], 3);
+    return stbi_write_png_to_func(appendBytes, &out, img.w, img.h, 3, rgb.data(), img.w * 3) != 0;
+}
+
+bool encodeJpeg(const Image& img, int quality, std::vector<uint8_t>& out) {
+    out.clear();
+    if (img.w <= 0 || img.h <= 0) return false;
+    return stbi_write_jpg_to_func(appendBytes, &out, img.w, img.h, 4, img.rgba.data(), quality) != 0;
 }
 
 }  // namespace vn

@@ -12,6 +12,7 @@
 #include <memory>
 #include <set>
 
+#include "image.h"
 #include "renpy_archive.h"
 #include "renpy_pickle.h"
 #include "renpy_rpy.h"
@@ -193,7 +194,8 @@ struct CondExpr {
 
 class Converter {
 public:
-    Converter(RenpyImportStats& st, RenpyProgressFn fn, void* user) : st_(st), progress_(fn), user_(user) {}
+    Converter(RenpyImportStats& st, const RenpyImportOptions& opt, RenpyProgressFn fn, void* user)
+        : st_(st), opt_(opt), progress_(fn), user_(user) {}
     bool run(const std::string& gamePath, const std::string& outDir);
 
 private:
@@ -262,6 +264,7 @@ private:
     }
 
     RenpyImportStats& st_;
+    RenpyImportOptions opt_;
     RenpyProgressFn progress_;
     void* user_;
 
@@ -311,6 +314,10 @@ private:
     std::map<std::string, Issue> issues_;
     std::vector<std::string> notes_;
     int w_ = 0, h_ = 0;
+    double scale_ = 1.0;  // picture scale (game -> output)
+    bool resize() const { return opt_.maxWidth > 0 && opt_.maxHeight > 0; }
+    int sc(double v) const { return (int)lround(v * scale_); }
+    bool convertImage(const GameFile& f, int cat, const std::string& dst);
 };
 
 // ---------------------------------------------------------------- input
@@ -628,6 +635,8 @@ std::string Converter::assetOut(int cat, const std::string& lowerPath) {
     std::string rel = sanitizeName(lowerPath);
     for (const char* pre : {"images/", "audio/"})
         if (startsWith(rel, pre)) rel = rel.substr(strlen(pre));
+    if (cat < 2 && resize() && isImageExt(fileExt(rel)) && fileExt(rel) != "avif")
+        rel = stripExt(rel) + (cat == 0 ? ".jpg" : ".png");
     std::string dir = cat == 0 ? "background/" : cat == 1 ? "foreground/" : "sound/";
     std::string cand = rel;
     for (int n = 2; usedOut_.count(dir + cand); n++) cand = stripExt(rel) + "_" + std::to_string(n) + "." + fileExt(rel);
@@ -681,6 +690,16 @@ bool Converter::copyAssets(const std::string& outDir) {
             continue;
         }
         makeDirs(dirName(dst));
+        std::string se = fileExt(kv.first.second);
+        if (kv.first.first < 2 && resize() && isImageExt(se) && se != "avif") {
+            s.reset();
+            if (convertImage(*f, kv.first.first, dst)) {
+                st_.images++;
+                continue;
+            }
+            unsupported("image could not be decoded (copied as is)", kv.first.second);
+            s = openFile(*f);
+        }
         FILE* o = fopen(dst.c_str(), "wb");
         if (!o) {
             st_.error = "cannot write " + dst;
@@ -723,10 +742,24 @@ bool Converter::copyAssets(const std::string& outDir) {
     return true;
 }
 
+// Decodes, scales by scale_ and re-encodes one picture (JPEG for backgrounds, PNG for sprites).
+bool Converter::convertImage(const GameFile& f, int cat, const std::string& dst) {
+    Image img;
+    {
+        auto s = openFile(f);
+        if (!s || !decodeImage(*s, img)) return false;
+    }
+    int dw = std::max(1, sc(img.w)), dh = std::max(1, sc(img.h));
+    if (dw != img.w || dh != img.h) img = scaleImage(img, dw, dh);
+    std::vector<uint8_t> out;
+    bool ok = cat == 0 ? encodeJpeg(img, opt_.jpegQuality, out) : encodePng(img, out);
+    return ok && writeWholeFile(dst, out.data(), out.size());
+}
+
 bool Converter::writeReport(const std::string& outDir) {
     std::string r;
     r += "Ren'Py import report\n====================\n\n";
-    r += strf("title: %s\nresolution: %dx%d\nscripts read: %d, .scr written: %d\n", st_.title.c_str(), w_, h_,
+    r += strf("title: %s\nresolution: %dx%d (pictures scaled x%.3f)\nscripts read: %d, .scr written: %d\n", st_.title.c_str(), w_, h_, scale_,
               st_.scripts, st_.scrFiles);
     r += strf("labels: %d, lines of dialogue: %d, menus: %d, jumps: %d, calls: %d\n", st_.labels, st_.says, st_.menus,
               st_.jumps, st_.calls);
@@ -1026,8 +1059,8 @@ void Converter::showScene(Pickle& pk, int node, bool scene) {
     Sprite sp;
     sp.tag = tag;
     sp.file = file;
-    sp.x = off ? (pos == "offscreenleft" ? -iw : w_) : (int)lround((w_ - iw) * xa);
-    sp.y = (int)lround((h_ - ih) * ya);
+    sp.x = sc(off ? (pos == "offscreenleft" ? -iw : w_) : (w_ - iw) * xa);
+    sp.y = sc((h_ - ih) * ya);
     int k = slotFor(tag);
     line(strf("setvar __i%d = \"%s\"", k, file.c_str()));
     line(strf("setvar __x%d = %d", k, sp.x));
@@ -1685,6 +1718,7 @@ bool Converter::run(const std::string& gamePathIn, const std::string& outDir) {
     }
     st_.width = w_;
     st_.height = h_;
+    if (resize()) scale_ = std::min(1.0, std::min((double)opt_.maxWidth / w_, (double)opt_.maxHeight / h_));
     if (st_.title.empty()) st_.title = baseName(gamePath);
 
     // pass 2: translate
@@ -1716,7 +1750,7 @@ bool Converter::run(const std::string& gamePathIn, const std::string& outDir) {
     }
     std::string info = "title=" + st_.title + "\n";
     writeWholeFile(joinPath(outDir, "info.txt"), info.data(), info.size());
-    std::string img = strf("width=%d\nheight=%d\n", w_, h_);
+    std::string img = strf("width=%d\nheight=%d\n", std::max(1, sc(w_)), std::max(1, sc(h_)));
     writeWholeFile(joinPath(outDir, "img.ini"), img.data(), img.size());
     writeReport(outDir);
     tick("done", 1, 1);
@@ -1726,9 +1760,9 @@ bool Converter::run(const std::string& gamePathIn, const std::string& outDir) {
 }  // namespace
 
 bool importRenpy(const std::string& gamePath, const std::string& outDir, RenpyImportStats& stats,
-                 RenpyProgressFn progress, void* user) {
+                 const RenpyImportOptions& options, RenpyProgressFn progress, void* user) {
     stats = RenpyImportStats();
-    Converter c(stats, progress, user);
+    Converter c(stats, options, progress, user);
     bool ok = c.run(gamePath, outDir);
     if (!ok && stats.error.empty()) stats.error = "import failed";
     return ok;
