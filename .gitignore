@@ -14,3 +14,7 @@ tools/hosttest/hosttest
 
 # local test data
 _testdata/
+
+# rpy2vnds
+tools/rpy2vnds/obj/
+tools/rpy2vnds/rpy2vnds

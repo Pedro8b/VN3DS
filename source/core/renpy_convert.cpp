@@ -1,0 +1,1740 @@
+#include "renpy_convert.h"
+
+#include <zlib.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdarg>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <set>
+
+#include "renpy_archive.h"
+#include "renpy_pickle.h"
+#include "util.h"
+#include "vfs.h"
+
+namespace vn {
+
+namespace {
+
+using py::Pickle;
+
+const int kMaxCallDepth = 8;
+
+// ---------------------------------------------------------------- small helpers
+
+std::string strf(const char* fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    return buf;
+}
+
+bool isIdentStart(char c) { return std::isalpha((unsigned char)c) || c == '_'; }
+bool isIdentChar(char c) { return std::isalnum((unsigned char)c) || c == '_'; }
+
+bool isImageExt(const std::string& e) {
+    return e == "png" || e == "jpg" || e == "jpeg" || e == "webp" || e == "bmp" || e == "gif" || e == "avif";
+}
+bool isAudioExt(const std::string& e) {
+    return e == "ogg" || e == "opus" || e == "mp3" || e == "wav" || e == "flac" || e == "m4a" || e == "aac";
+}
+
+// Lower-case, '/'-separated, only [a-z0-9._/-]: safe as one VNDS script token.
+std::string sanitizeName(const std::string& p) {
+    std::string o;
+    for (char c : toLower(normPath(p))) {
+        if (std::isalnum((unsigned char)c) || c == '.' || c == '/' || c == '-' || c == '_') o.push_back(c);
+        else o.push_back('_');
+    }
+    return o;
+}
+
+// Ren'Py variable name -> VNDS variable name.
+std::string varName(const std::string& n) {
+    std::string s = n;
+    if (startsWith(s, "store.")) s = s.substr(6);
+    if (startsWith(s, "persistent.")) s = "persistent_" + s.substr(11);
+    for (auto& c : s)
+        if (c == '.') c = '_';
+    if (s == "selected" || startsWith(s, "__")) s = "rp" + s;
+    return s;
+}
+
+// ---------------------------------------------------------------- expression tokens
+
+struct Tok {
+    enum T { END, NAME, NUM, STR, OP } t = END;
+    std::string s;
+};
+
+std::vector<Tok> lex(const std::string& e) {
+    std::vector<Tok> out;
+    size_t i = 0;
+    while (i < e.size()) {
+        char c = e[i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            i++;
+            continue;
+        }
+        Tok t;
+        if (isIdentStart(c)) {
+            size_t j = i;
+            while (j < e.size() && (isIdentChar(e[j]) || e[j] == '.')) j++;
+            t.t = Tok::NAME;
+            t.s = e.substr(i, j - i);
+            // string prefixes: u"", r"", b""
+            if (j < e.size() && (e[j] == '"' || e[j] == '\'') && t.s.size() <= 2 &&
+                t.s.find_first_not_of("urbURB") == std::string::npos) {
+                i = j;
+                continue;
+            }
+            i = j;
+        } else if (std::isdigit((unsigned char)c) || (c == '.' && i + 1 < e.size() && std::isdigit((unsigned char)e[i + 1]))) {
+            size_t j = i;
+            while (j < e.size() && (std::isalnum((unsigned char)e[j]) || e[j] == '.')) j++;
+            t.t = Tok::NUM;
+            t.s = e.substr(i, j - i);
+            i = j;
+        } else if (c == '"' || c == '\'') {
+            bool triple = e.compare(i, 3, std::string(3, c)) == 0;
+            size_t j = i + (triple ? 3 : 1);
+            std::string v;
+            while (j < e.size()) {
+                if (e[j] == '\\' && j + 1 < e.size()) {
+                    char n = e[j + 1];
+                    v.push_back(n == 'n' ? '\n' : n == 't' ? '\t' : n);
+                    j += 2;
+                    continue;
+                }
+                if (triple ? e.compare(j, 3, std::string(3, c)) == 0 : e[j] == c) break;
+                v.push_back(e[j++]);
+            }
+            j += triple ? 3 : 1;
+            t.t = Tok::STR;
+            t.s = v;
+            i = std::min(j, e.size());
+        } else {
+            static const char* ops[] = {"==", "!=", ">=", "<=", "+=", "-=", "*=", "**", "//", "<", ">", "=", "+", "-",
+                                        "*", "/", "%", "(", ")", "[", "]", "{", "}", ",", ":", ";"};
+            t.t = Tok::OP;
+            t.s = std::string(1, c);
+            for (const char* op : ops) {
+                size_t n = strlen(op);
+                if (e.compare(i, n, op) == 0) {
+                    t.s = op;
+                    break;
+                }
+            }
+            i += t.s.size();
+        }
+        out.push_back(t);
+    }
+    return out;
+}
+
+// First string literal in an expression ("" if none). Skips the _() translation marker.
+bool firstString(const std::string& e, std::string& out) {
+    for (auto& t : lex(e))
+        if (t.t == Tok::STR) {
+            out = t.s;
+            return true;
+        }
+    return false;
+}
+
+// Text of a string-literal-only expression such as  "file.ogg"  or  _("Name").
+bool literalString(const std::string& e, std::string& out) {
+    auto t = lex(e);
+    if (t.size() == 1 && t[0].t == Tok::STR) {
+        out = t[0].s;
+        return true;
+    }
+    if (t.size() == 4 && t[0].t == Tok::NAME && t[0].s == "_" && t[1].s == "(" && t[2].t == Tok::STR && t[3].s == ")") {
+        out = t[2].s;
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- game files
+
+struct GameFile {
+    std::string path;  // original case, relative to game/
+    int arc = -1;      // archive index, or -1 for a loose file
+    size_t entry = 0;
+};
+
+struct ImageDef {
+    std::vector<std::string> name;  // ("sylvie", "green", "smile")
+    std::string file;               // lower-case game path, or
+    std::string color;              // "#rrggbb" for Solid / color images
+};
+
+struct Sprite {
+    std::string tag;
+    std::string file;  // foreground-relative output path
+    int x = 0, y = 0;
+};
+
+struct CondExpr {
+    enum T { CMP, AND, OR, NOT, CONST, BAD } t = BAD;
+    std::string a, op, b;
+    int l = -1, r = -1;
+    bool value = false;
+};
+
+class Converter {
+public:
+    Converter(RenpyImportStats& st, RenpyProgressFn fn, void* user) : st_(st), progress_(fn), user_(user) {}
+    bool run(const std::string& gamePath, const std::string& outDir);
+
+private:
+    // ---- input
+    bool scanGame(const std::string& gameDir);
+    void scanDir(const std::string& base, const std::string& rel);
+    const GameFile* findFile(const std::string& path) const;
+    std::unique_ptr<Stream> openFile(const GameFile& f) const;
+    bool readFile(const GameFile& f, std::vector<uint8_t>& out) const;
+    bool imageSize(const std::string& lowerPath, int& w, int& h);
+
+    // ---- definitions pass
+    void collectDefs(Pickle& pk, int node);
+    bool collectLabels(Pickle& pk, int list, const std::string& scr);
+    void defineImage(const std::vector<std::string>& name, const std::string& code);
+    void definePython(const std::string& code, bool init);
+    void defineVar(const std::string& store, const std::string& name, const std::string& expr);
+    void autoImages();
+
+    // ---- translation
+    void translateFile(Pickle& pk, int stmts, const std::string& scr);
+    void block(Pickle& pk, int list);
+    void stmt(Pickle& pk, int node, int nextNode);
+    void say(Pickle& pk, int node);
+    void showScene(Pickle& pk, int node, bool scene);
+    void hide(Pickle& pk, int node);
+    void menu(Pickle& pk, int node);
+    void ifStmt(Pickle& pk, int node);
+    void whileStmt(Pickle& pk, int node);
+    void userStatement(Pickle& pk, int node);
+    void python(const std::string& code);
+    bool assignment(const std::string& line);
+    void jumpTo(const std::string& label);
+    void callLabel(const std::string& label);
+
+    // ---- visuals
+    bool resolveImage(const std::vector<std::string>& name, const std::string& tag, const ImageDef*& out);
+    std::string bgPath(const ImageDef& d);
+    std::string fgPath(const ImageDef& d);
+    int slotFor(const std::string& tag);
+    void flushVisuals(int fadeFrames);
+    void forgetView();
+
+    // ---- conditions
+    int parseCond(const std::vector<Tok>& t, size_t& i, int level);
+    int parseOperand(const std::vector<Tok>& t, size_t& i, std::string& out);
+    bool compileCond(const std::string& expr, std::string& ifLine);
+    void emitCond(int e, const std::string& flag);
+
+    // ---- text / audio
+    std::string convertText(const std::string& in);
+    std::string audioPath(const std::string& expr);
+
+    // ---- output
+    void line(const std::string& s) {
+        out_ += s;
+        out_ += '\n';
+    }
+    void unsupported(const std::string& kind, const std::string& detail);
+    std::string assetOut(int cat, const std::string& lowerPath);
+    std::string colorImage(const std::string& color);
+    bool copyAssets(const std::string& outDir);
+    bool writeReport(const std::string& outDir);
+    bool tick(const char* stage, int done, int total) {
+        return !progress_ || progress_(user_, stage, done, total);
+    }
+
+    RenpyImportStats& st_;
+    RenpyProgressFn progress_;
+    void* user_;
+
+    std::string gameDir_;
+    std::vector<std::unique_ptr<RpaArchive>> arcs_;
+    std::map<std::string, GameFile> files_;  // key: lower-case path relative to game/
+    std::map<std::string, std::pair<int, int>> sizes_;
+
+    // definitions
+    std::vector<ImageDef> images_;
+    std::map<std::string, std::vector<size_t>> byTag_;
+    struct Character {
+        std::string name;   // display name ("" = narrator)
+        std::string image;  // image tag for say attributes
+    };
+    std::map<std::string, Character> chars_;
+    std::map<std::string, std::string> audioNames_;  // audio.x -> game path
+    std::vector<std::string> initLines_;             // setvar lines for main.scr
+    std::map<std::string, std::string> labelFile_;   // label -> .scr
+    std::string lastSceneTag_ = "bg";
+
+    // per-file translation state
+    std::string out_, scr_, srcFile_;
+    int curLine_ = 0;
+    int counter_ = 0;
+
+    // view state (static knowledge of what is on screen)
+    bool known_ = false;
+    std::string bg_;
+    std::vector<Sprite> sprites_;
+    bool dirtyFull_ = false;
+    std::vector<Sprite> pendingAdds_;
+    std::map<std::string, std::vector<std::string>> attrs_;  // tag -> last attributes
+    std::map<std::string, int> slots_;                       // tag -> runtime slot
+    std::map<std::string, std::string> spritePos_;           // tag -> last position transform
+
+    // output assets: (cat, game path) -> output relative path
+    std::map<std::pair<int, std::string>, std::string> assets_;
+    std::set<std::string> usedOut_;
+    std::map<std::string, std::string> colors_;  // color -> background path
+
+    // report
+    struct Issue {
+        int count = 0;
+        std::vector<std::string> examples;
+    };
+    std::map<std::string, Issue> issues_;
+    std::vector<std::string> notes_;
+    int w_ = 0, h_ = 0;
+};
+
+// ---------------------------------------------------------------- input
+
+void Converter::scanDir(const std::string& base, const std::string& rel) {
+    std::string dir = rel.empty() ? base : joinPath(base, rel);
+    for (auto& d : listDir(dir, true, false)) {
+        std::string l = toLower(d);
+        if (rel.empty() && (l == "saves" || l == "cache" || l == "tl")) continue;
+        scanDir(base, rel.empty() ? d : joinPath(rel, d));
+    }
+    for (auto& f : listDir(dir, false, true)) {
+        std::string r = rel.empty() ? f : joinPath(rel, f);
+        GameFile g;
+        g.path = r;
+        files_[toLower(r)] = g;  // loose files win over archives
+    }
+}
+
+bool Converter::scanGame(const std::string& gameDir) {
+    gameDir_ = gameDir;
+    for (auto& f : listDir(gameDir, false, true)) {
+        if (fileExt(f) != "rpa") continue;
+        std::unique_ptr<RpaArchive> a(new RpaArchive());
+        std::string err;
+        if (!a->open(joinPath(gameDir, f), &err)) {
+            notes_.push_back("archive skipped: " + err);
+            continue;
+        }
+        int ai = (int)arcs_.size();
+        for (size_t i = 0; i < a->entries().size(); i++) {
+            std::string key = toLower(a->entries()[i].name);
+            if (files_.count(key)) continue;
+            GameFile g;
+            g.path = a->entries()[i].name;
+            g.arc = ai;
+            g.entry = i;
+            files_[key] = g;
+        }
+        arcs_.push_back(std::move(a));
+    }
+    // loose files override archive entries
+    std::map<std::string, GameFile> arcFiles;
+    arcFiles.swap(files_);
+    scanDir(gameDir, "");
+    for (auto& kv : arcFiles)
+        if (!files_.count(kv.first)) files_.insert(kv);
+    return !files_.empty();
+}
+
+const GameFile* Converter::findFile(const std::string& path) const {
+    auto it = files_.find(toLower(normPath(path)));
+    return it == files_.end() ? nullptr : &it->second;
+}
+
+std::unique_ptr<Stream> Converter::openFile(const GameFile& f) const {
+    if (f.arc >= 0) return arcs_[f.arc]->openEntry(f.entry);
+    auto s = FileStream::open(joinPath(gameDir_, f.path));
+    return std::unique_ptr<Stream>(s.release());
+}
+
+bool Converter::readFile(const GameFile& f, std::vector<uint8_t>& out) const {
+    auto s = openFile(f);
+    return s && s->readAll(out);
+}
+
+// Reads only the header: PNG, JPEG, WebP.
+bool Converter::imageSize(const std::string& lowerPath, int& w, int& h) {
+    auto c = sizes_.find(lowerPath);
+    if (c != sizes_.end()) {
+        w = c->second.first;
+        h = c->second.second;
+        return w > 0;
+    }
+    w = h = 0;
+    const GameFile* f = findFile(lowerPath);
+    std::unique_ptr<Stream> s = f ? openFile(*f) : nullptr;
+    if (s) {
+        uint8_t b[32] = {0};
+        size_t n = s->read(b, sizeof b);
+        if (n >= 24 && memcmp(b, "\x89PNG", 4) == 0) {
+            w = (b[16] << 24) | (b[17] << 16) | (b[18] << 8) | b[19];
+            h = (b[20] << 24) | (b[21] << 16) | (b[22] << 8) | b[23];
+        } else if (n >= 30 && memcmp(b, "RIFF", 4) == 0 && memcmp(b + 8, "WEBP", 4) == 0) {
+            if (memcmp(b + 12, "VP8 ", 4) == 0) {
+                w = (b[26] | (b[27] << 8)) & 0x3FFF;
+                h = (b[28] | (b[29] << 8)) & 0x3FFF;
+            } else if (memcmp(b + 12, "VP8L", 4) == 0) {
+                uint32_t v = b[21] | (b[22] << 8) | (b[23] << 16) | ((uint32_t)b[24] << 24);
+                w = (int)(v & 0x3FFF) + 1;
+                h = (int)((v >> 14) & 0x3FFF) + 1;
+            } else if (memcmp(b + 12, "VP8X", 4) == 0) {
+                w = (b[24] | (b[25] << 8) | (b[26] << 16)) + 1;
+                h = (b[27] | (b[28] << 8) | (b[29] << 16)) + 1;
+            }
+        } else if (n >= 4 && b[0] == 0xFF && b[1] == 0xD8) {
+            int64_t pos = 2;
+            for (int guard = 0; guard < 4096; guard++) {
+                uint8_t m[9];
+                s->seek(pos, SEEK_SET);
+                if (s->read(m, 4) != 4 || m[0] != 0xFF) break;
+                int marker = m[1];
+                int len = (m[2] << 8) | m[3];
+                if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) {
+                    if (s->read(m, 5) != 5) break;
+                    h = (m[1] << 8) | m[2];
+                    w = (m[3] << 8) | m[4];
+                    break;
+                }
+                pos += 2 + len;
+            }
+        }
+    }
+    sizes_[lowerPath] = std::make_pair(w, h);
+    return w > 0;
+}
+
+// ---------------------------------------------------------------- definitions
+
+void Converter::defineImage(const std::vector<std::string>& name, const std::string& code) {
+    if (name.empty()) return;
+    ImageDef d;
+    d.name = name;
+    std::string s;
+    auto t = lex(code);
+    if (!firstString(code, s)) {
+        unsupported("image (no file)", toLower(name[0]) + ": " + code.substr(0, 60));
+        return;
+    }
+    if (!t.empty() && t[0].t == Tok::NAME && t[0].s != "Image" && t[0].s != "Solid" && t[0].s != "_")
+        unsupported("image (approximated)", code.substr(0, 60));
+    if (s.size() >= 2 && s[0] == '#') {
+        d.color = s;
+    } else if (isImageExt(fileExt(s))) {
+        if (findFile(s)) d.file = toLower(normPath(s));
+        else if (findFile("images/" + s)) d.file = toLower(normPath("images/" + s));
+        else {
+            unsupported("image file missing", s);
+            return;
+        }
+    } else {
+        // alias of another image: image eileen = "eileen happy"
+        std::vector<std::string> ref;
+        for (auto& p : split(s, ' '))
+            if (!p.empty()) ref.push_back(p);
+        const ImageDef* r = nullptr;
+        if (ref.empty() || !resolveImage(ref, ref[0], r)) {
+            unsupported("image (unknown reference)", s);
+            return;
+        }
+        d.file = r->file;
+        d.color = r->color;
+    }
+    // explicit definitions replace automatic ones with the same name
+    for (auto& i : images_)
+        if (i.name == name) {
+            i = d;
+            return;
+        }
+    byTag_[name[0]].push_back(images_.size());
+    images_.push_back(d);
+}
+
+void Converter::autoImages() {
+    for (auto& kv : files_) {
+        const std::string& p = kv.first;
+        if (!startsWith(p, "images/") || !isImageExt(fileExt(p))) continue;
+        std::vector<std::string> name;
+        for (auto& part : split(stripExt(baseName(p)), ' '))
+            if (!part.empty()) name.push_back(part);
+        if (name.empty()) continue;
+        ImageDef d;
+        d.name = name;
+        d.file = p;
+        byTag_[name[0]].push_back(images_.size());
+        images_.push_back(d);
+    }
+}
+
+void Converter::defineVar(const std::string& store, const std::string& name, const std::string& expr) {
+    auto t = lex(expr);
+    if (store == "store.config") {
+        std::string s;
+        if (name == "name" && firstString(expr, s)) st_.title = s;
+        if (name == "screen_width" && t.size() == 1 && t[0].t == Tok::NUM) w_ = atoi(t[0].s.c_str());
+        if (name == "screen_height" && t.size() == 1 && t[0].t == Tok::NUM) h_ = atoi(t[0].s.c_str());
+        return;
+    }
+    if (store == "store.audio") {
+        std::string s;
+        if (literalString(expr, s)) audioNames_[toLower(name)] = s;
+        return;
+    }
+    if (store != "store" && store != "store.persistent") return;
+    if (!t.empty() && t[0].t == Tok::NAME &&
+        (t[0].s == "Character" || t[0].s == "ADVCharacter" || t[0].s == "NVLCharacter" || t[0].s == "DynamicCharacter")) {
+        Character c;
+        bool dynamic = t[0].s == "DynamicCharacter";
+        // first positional argument, or name=
+        int depth = 0;
+        bool firstArg = true;
+        for (size_t i = 1; i < t.size(); i++) {
+            if (t[i].s == "(" || t[i].s == "[" || t[i].s == "{") depth++;
+            else if (t[i].s == ")" || t[i].s == "]" || t[i].s == "}") depth--;
+            else if (depth == 1 && t[i].s == ",") firstArg = false;
+            if (depth != 1) continue;
+            bool kw = t[i].t == Tok::NAME && i + 1 < t.size() && t[i + 1].s == "=";
+            if (firstArg && i == 2) {
+                if (t[i].t == Tok::STR) c.name = t[i].s;
+                else if (t[i].s == "_" && i + 2 < t.size() && t[i + 2].t == Tok::STR) c.name = t[i + 2].s;
+            }
+            if (kw && (t[i].s == "name" || t[i].s == "who") && i + 2 < t.size() && t[i + 2].t == Tok::STR) c.name = t[i + 2].s;
+            if (kw && t[i].s == "image" && i + 2 < t.size() && t[i + 2].t == Tok::STR) c.image = t[i + 2].s;
+        }
+        if (dynamic && !c.name.empty()) c.name = "[" + c.name + "]";
+        chars_[name] = c;
+        return;
+    }
+    std::string v = varName(store == "store.persistent" ? "persistent." + name : name);
+    const char* cmd = store == "store.persistent" ? "gsetvar" : "setvar";
+    if (t.size() == 1 && t[0].t == Tok::NUM && t[0].s.find('.') == std::string::npos)
+        initLines_.push_back(strf("%s %s = %s", cmd, v.c_str(), t[0].s.c_str()));
+    else if (t.size() == 2 && t[0].s == "-" && t[1].t == Tok::NUM)
+        initLines_.push_back(strf("%s %s = -%s", cmd, v.c_str(), t[1].s.c_str()));
+    else if (t.size() == 1 && t[0].t == Tok::NAME && (t[0].s == "True" || t[0].s == "False" || t[0].s == "None"))
+        initLines_.push_back(strf("%s %s = %d", cmd, v.c_str(), t[0].s == "True" ? 1 : 0));
+    else if (t.size() == 1 && t[0].t == Tok::STR && t[0].s.find('"') == std::string::npos)
+        initLines_.push_back(strf("%s %s = \"%s\"", cmd, v.c_str(), t[0].s.c_str()));
+}
+
+void Converter::definePython(const std::string& code, bool init) {
+    size_t g = code.find("gui.init(");
+    if (g != std::string::npos) {
+        auto t = lex(code.substr(g + 9, 40));
+        if (t.size() >= 3 && t[0].t == Tok::NUM && t[2].t == Tok::NUM) {
+            w_ = atoi(t[0].s.c_str());
+            h_ = atoi(t[2].s.c_str());
+        }
+    }
+    if (!init) return;
+    for (auto& l : split(code, '\n')) {
+        std::string s = trim(l);
+        auto t = lex(s);
+        if (t.size() >= 3 && t[0].t == Tok::NAME && t[1].s == "=") {
+            std::string n = t[0].s;
+            std::string store = "store";
+            if (startsWith(n, "config.")) store = "store.config", n = n.substr(7);
+            else if (startsWith(n, "persistent.")) store = "store.persistent", n = n.substr(11);
+            else if (n.find('.') != std::string::npos) continue;
+            defineVar(store, n, s.substr(s.find('=') + 1));
+        }
+    }
+}
+
+// Labels may also sit inside other blocks (if / menu / while / translate).
+bool Converter::collectLabels(Pickle& pk, int list, const std::string& scr) {
+    bool any = false;
+    for (int n : pk.seq(list)) {
+        std::string k = pk.shortName(n);
+        if (k == "Label") {
+            labelFile_[pk.str(pk.attr(n, "name"))] = scr;
+            any = true;
+            collectLabels(pk, pk.attr(n, "block"), scr);
+        } else if (k == "If") {
+            for (int e : pk.seq(pk.attr(n, "entries"))) any |= collectLabels(pk, pk.item(e, 1), scr);
+        } else if (k == "Menu") {
+            for (int it : pk.seq(pk.attr(n, "items"))) any |= collectLabels(pk, pk.item(it, 2), scr);
+        } else if (k == "While" || k == "Translate") {
+            any |= collectLabels(pk, pk.attr(n, "block"), scr);
+        }
+    }
+    return any;
+}
+
+void Converter::collectDefs(Pickle& pk, int node) {
+    std::string k = pk.shortName(node);
+    curLine_ = (int)pk.integer(pk.attr(node, "linenumber"));
+    if (k == "Init") {
+        for (int n : pk.seq(pk.attr(node, "block"))) collectDefs(pk, n);
+    } else if (k == "Define" || k == "Default") {
+        std::string store = pk.str(pk.attr(node, "store"));
+        if (store.empty()) store = "store";
+        defineVar(store, pk.str(pk.attr(node, "varname")), pk.pyCode(pk.attr(node, "code")));
+    } else if (k == "Image") {
+        std::vector<std::string> name;
+        for (int p : pk.seq(pk.attr(node, "imgname"))) name.push_back(pk.str(p));
+        int code = pk.attr(node, "code");
+        if (!pk.isNone(code) && code >= 0) defineImage(name, pk.pyCode(code));
+        else unsupported("image (ATL)", name.empty() ? "?" : name[0]);
+    } else if (k == "Python" || k == "EarlyPython") {
+        definePython(pk.pyCode(pk.attr(node, "code")), true);
+    }
+}
+
+// ---------------------------------------------------------------- report / assets
+
+void Converter::unsupported(const std::string& kind, const std::string& detail) {
+    Issue& is = issues_[kind];
+    is.count++;
+    st_.unsupported++;
+    if (is.examples.size() < 8) {
+        std::string d = detail;
+        for (auto& c : d)
+            if (c == '\n') c = ' ';
+        if (d.size() > 100) d = d.substr(0, 100) + "...";
+        is.examples.push_back(srcFile_.empty() ? d : strf("%s:%d: %s", srcFile_.c_str(), curLine_, d.c_str()));
+    }
+}
+
+// cat: 0 = background, 1 = foreground, 2 = sound. Returns the path used in the script.
+std::string Converter::assetOut(int cat, const std::string& lowerPath) {
+    auto key = std::make_pair(cat, lowerPath);
+    auto it = assets_.find(key);
+    if (it != assets_.end()) return it->second;
+    std::string rel = sanitizeName(lowerPath);
+    for (const char* pre : {"images/", "audio/"})
+        if (startsWith(rel, pre)) rel = rel.substr(strlen(pre));
+    std::string dir = cat == 0 ? "background/" : cat == 1 ? "foreground/" : "sound/";
+    std::string cand = rel;
+    for (int n = 2; usedOut_.count(dir + cand); n++) cand = stripExt(rel) + "_" + std::to_string(n) + "." + fileExt(rel);
+    usedOut_.insert(dir + cand);
+    assets_[key] = cand;
+    std::string e = fileExt(rel);
+    if (e == "webp" || e == "avif") unsupported("image format not playable yet (needs conversion)", lowerPath);
+    if (e == "opus") unsupported("audio format not playable yet (needs conversion)", lowerPath);
+    return cand;
+}
+
+static void put32(std::vector<uint8_t>& v, uint32_t x) {
+    for (int i = 3; i >= 0; i--) v.push_back((uint8_t)(x >> (8 * i)));
+}
+
+static void pngChunk(std::vector<uint8_t>& png, const char* type, const std::vector<uint8_t>& data) {
+    put32(png, (uint32_t)data.size());
+    size_t start = png.size();
+    png.insert(png.end(), type, type + 4);
+    png.insert(png.end(), data.begin(), data.end());
+    put32(png, (uint32_t)crc32(0, png.data() + start, (uInt)(png.size() - start)));
+}
+
+// A small solid-colour PNG for "scene black" and Solid("#...") images.
+std::string Converter::colorImage(const std::string& colorIn) {
+    std::string c = toLower(colorIn);
+    auto it = colors_.find(c);
+    if (it != colors_.end()) return it->second;
+    std::string hex = c.substr(1);
+    if (hex.size() == 3 || hex.size() == 4) {
+        std::string x;
+        for (size_t i = 0; i < 3; i++) x += std::string(2, hex[i]);
+        hex = x;
+    }
+    if (hex.size() < 6) hex = "000000";
+    hex = hex.substr(0, 6);
+    std::string rel = "color_" + hex + ".png";
+    colors_[c] = rel;
+    return rel;
+}
+
+bool Converter::copyAssets(const std::string& outDir) {
+    int total = (int)assets_.size() + (int)colors_.size(), done = 0;
+    std::vector<uint8_t> buf(64 * 1024);
+    for (auto& kv : assets_) {
+        if (!tick("copying files", done++, total)) return false;
+        const std::string dir = kv.first.first == 0 ? "background" : kv.first.first == 1 ? "foreground" : "sound";
+        std::string dst = joinPath(joinPath(outDir, dir), kv.second);
+        const GameFile* f = findFile(kv.first.second);
+        std::unique_ptr<Stream> s = f ? openFile(*f) : nullptr;
+        if (!s) {
+            unsupported("file missing", kv.first.second);
+            continue;
+        }
+        makeDirs(dirName(dst));
+        FILE* o = fopen(dst.c_str(), "wb");
+        if (!o) {
+            st_.error = "cannot write " + dst;
+            return false;
+        }
+        size_t n;
+        while ((n = s->read(buf.data(), buf.size())) > 0) fwrite(buf.data(), 1, n, o);
+        fclose(o);
+        if (kv.first.first == 2) st_.sounds++;
+        else st_.images++;
+    }
+    for (auto& kv : colors_) {
+        tick("copying files", done++, total);
+        std::string hex = kv.second.substr(6, 6);
+        uint8_t rgb[3];
+        for (int i = 0; i < 3; i++) rgb[i] = (uint8_t)strtoul(hex.substr(i * 2, 2).c_str(), nullptr, 16);
+        const int W = 16, H = 16;
+        std::vector<uint8_t> rawImg;
+        for (int y = 0; y < H; y++) {
+            rawImg.push_back(0);
+            for (int x = 0; x < W; x++) rawImg.insert(rawImg.end(), rgb, rgb + 3);
+        }
+        uLongf zl = compressBound((uLong)rawImg.size());
+        std::vector<uint8_t> z(zl);
+        compress(z.data(), &zl, rawImg.data(), (uLong)rawImg.size());
+        z.resize(zl);
+        std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+        std::vector<uint8_t> ihdr;
+        put32(ihdr, W);
+        put32(ihdr, H);
+        ihdr.insert(ihdr.end(), {8, 2, 0, 0, 0});
+        pngChunk(png, "IHDR", ihdr);
+        pngChunk(png, "IDAT", z);
+        pngChunk(png, "IEND", {});
+        std::string dst = joinPath(joinPath(outDir, "background"), kv.second);
+        makeDirs(dirName(dst));
+        writeWholeFile(dst, png.data(), png.size());
+        st_.images++;
+    }
+    return true;
+}
+
+bool Converter::writeReport(const std::string& outDir) {
+    std::string r;
+    r += "Ren'Py import report\n====================\n\n";
+    r += strf("title: %s\nresolution: %dx%d\nscripts read: %d, .scr written: %d\n", st_.title.c_str(), w_, h_,
+              st_.scripts, st_.scrFiles);
+    r += strf("labels: %d, lines of dialogue: %d, menus: %d, jumps: %d, calls: %d\n", st_.labels, st_.says, st_.menus,
+              st_.jumps, st_.calls);
+    r += strf("images copied: %d, sounds copied: %d\n\n", st_.images, st_.sounds);
+    for (auto& n : notes_) r += "note: " + n + "\n";
+    if (issues_.empty()) r += "Everything was converted.\n";
+    else r += strf("Skipped or approximated: %d\n\n", st_.unsupported);
+    for (auto& kv : issues_) {
+        r += strf("[%s] x%d\n", kv.first.c_str(), kv.second.count);
+        for (auto& e : kv.second.examples) r += "    " + e + "\n";
+    }
+    return writeWholeFile(joinPath(outDir, "renpy_import.txt"), r.data(), r.size());
+}
+
+// ---------------------------------------------------------------- text and audio
+
+std::string Converter::convertText(const std::string& in) {
+    std::string o;
+    for (size_t i = 0; i < in.size(); i++) {
+        char c = in[i];
+        if (c == '{') {
+            if (i + 1 < in.size() && in[i + 1] == '{') {
+                o.push_back('{');
+                i++;
+                continue;
+            }
+            size_t e = in.find('}', i);
+            if (e != std::string::npos) {  // text tag: dropped
+                std::string tag = in.substr(i + 1, e - i - 1);
+                if (tag == "p" || startsWith(tag, "p=")) o += "\\n";
+                i = e;
+                continue;
+            }
+        } else if (c == '[') {
+            if (i + 1 < in.size() && in[i + 1] == '[') {
+                o.push_back('[');
+                i++;
+                continue;
+            }
+            size_t e = in.find(']', i);
+            if (e != std::string::npos) {
+                std::string v = in.substr(i + 1, e - i - 1);
+                size_t bang = v.find('!');
+                if (bang != std::string::npos) v.resize(bang);
+                bool simple = !v.empty() && isIdentStart(v[0]);
+                for (char ch : v)
+                    if (!isIdentChar(ch) && ch != '.') simple = false;
+                if (simple) {
+                    o += "{$" + varName(v) + "}";
+                    i = e;
+                    continue;
+                }
+                unsupported("text interpolation", in.substr(i, e - i + 1));
+            }
+        } else if (c == '\n') {
+            o += "\\n";
+            continue;
+        } else if (c == '\r') {
+            continue;
+        } else if (c == '$') {
+            o += "$$";
+            continue;
+        } else if (c == '\\') {
+            o += "\\\\";
+            continue;
+        }
+        o.push_back(c);
+    }
+    return o;
+}
+
+// File for a Ren'Py audio expression: "file.ogg", audio.name, name, ["a.ogg", ...].
+std::string Converter::audioPath(const std::string& expr) {
+    auto t = lex(expr);
+    std::string file;
+    if (!t.empty() && t[0].t == Tok::STR) file = t[0].s;
+    else if (t.size() >= 2 && t[0].s == "[" && t[1].t == Tok::STR) {
+        file = t[1].s;
+        if (t.size() > 3) unsupported("audio playlist (first file only)", expr);
+    } else if (t.size() == 1 && t[0].t == Tok::NAME) {
+        std::string n = toLower(t[0].s);
+        if (startsWith(n, "audio.")) n = n.substr(6);
+        auto it = audioNames_.find(n);
+        if (it != audioNames_.end()) file = it->second;
+    }
+    if (file.empty()) {
+        unsupported("audio expression", expr);
+        return "";
+    }
+    // Ren'Py "<from 1 to 3>file.ogg" partial playback
+    if (startsWith(file, "<")) {
+        size_t e = file.find('>');
+        if (e != std::string::npos) file = file.substr(e + 1);
+    }
+    for (const char* pre : {"", "audio/"}) {
+        std::string p = std::string(pre) + file;
+        if (findFile(p)) return assetOut(2, toLower(normPath(p)));
+    }
+    unsupported("audio file missing", file);
+    return "";
+}
+
+// ---------------------------------------------------------------- visuals
+
+bool Converter::resolveImage(const std::vector<std::string>& name, const std::string& tag, const ImageDef*& out) {
+    out = nullptr;
+    auto it = byTag_.find(tag);
+    if (it == byTag_.end()) return false;
+    std::vector<std::string> want, neg;
+    for (size_t i = 1; i < name.size(); i++) {
+        if (!name[i].empty() && name[i][0] == '-') neg.push_back(name[i].substr(1));
+        else want.push_back(name[i]);
+    }
+    const std::vector<std::string>& prev = attrs_[tag];
+    int best = -1, bestScore = -100000;
+    for (size_t idx : it->second) {
+        const ImageDef& d = images_[idx];
+        std::vector<std::string> has(d.name.begin() + 1, d.name.end());
+        if (has == want && neg.empty()) {
+            out = &d;
+            return true;
+        }
+        bool ok = true;
+        for (auto& w : want)
+            if (std::find(has.begin(), has.end(), w) == has.end()) ok = false;
+        for (auto& n : neg)
+            if (std::find(has.begin(), has.end(), n) != has.end()) ok = false;
+        if (!ok) continue;
+        int score = 0;
+        for (auto& h : has) {
+            if (std::find(want.begin(), want.end(), h) != want.end()) continue;
+            score += std::find(prev.begin(), prev.end(), h) != prev.end() ? 2 : -1;
+        }
+        if (score > bestScore) {
+            bestScore = score;
+            best = (int)idx;
+        }
+    }
+    if (best < 0) return false;
+    out = &images_[best];
+    return true;
+}
+
+std::string Converter::bgPath(const ImageDef& d) {
+    if (!d.color.empty()) return colorImage(d.color);
+    return assetOut(0, d.file);
+}
+
+std::string Converter::fgPath(const ImageDef& d) {
+    if (!d.color.empty()) {
+        unsupported("solid colour sprite", d.color);
+        return "";
+    }
+    return assetOut(1, d.file);
+}
+
+int Converter::slotFor(const std::string& tag) {
+    auto it = slots_.find(tag);
+    if (it != slots_.end()) return it->second;
+    int s = (int)slots_.size() + 1;
+    slots_[tag] = s;
+    return s;
+}
+
+void Converter::forgetView() {
+    known_ = false;
+    sprites_.clear();
+    pendingAdds_.clear();
+    dirtyFull_ = false;
+}
+
+// Writes pending scene changes. Runtime variables (__bg, __iN/__xN/__yN/__vN) always
+// hold the true state, so after a label (where several paths meet) the picture can be
+// rebuilt from them; inside straight-line code the known state is written directly.
+void Converter::flushVisuals(int fade) {
+    bool full = dirtyFull_ || (fade > 0 && !pendingAdds_.empty());
+    if (!full && pendingAdds_.empty()) return;
+    if (full) {
+        if (known_) {
+            line(strf("bgload %s %d", bg_.c_str(), fade));
+            for (auto& s : sprites_) line(strf("setimg %s %d %d", s.file.c_str(), s.x, s.y));
+        } else {
+            line(strf("bgload $__bg %d", fade));
+            for (auto& kv : slots_) {
+                int k = kv.second;
+                line(strf("if __v%d == 1", k));
+                line(strf("setimg $__i%d $__x%d $__y%d", k, k, k));
+                line("fi");
+            }
+        }
+    } else {
+        for (auto& s : pendingAdds_) line(strf("setimg %s %d %d", s.file.c_str(), s.x, s.y));
+    }
+    dirtyFull_ = false;
+    pendingAdds_.clear();
+}
+
+static int transitionFrames(const std::string& expr) {
+    std::string e = trim(expr);
+    if (e.empty() || e == "None") return 0;
+    if (e == "fade") return 45;
+    if (e == "dissolve") return 30;
+    size_t p = e.find('(');
+    if (p != std::string::npos) {
+        double secs = atof(e.c_str() + p + 1);
+        if (secs > 0) return std::max(1, std::min(240, (int)lround(secs * 60)));
+    }
+    return 30;
+}
+
+void Converter::showScene(Pickle& pk, int node, bool scene) {
+    int imspec = pk.attr(node, "imspec");
+    if (scene) {
+        for (auto& kv : slots_) line(strf("setvar __v%d = 0", kv.second));
+        sprites_.clear();
+        pendingAdds_.clear();
+        known_ = true;
+        dirtyFull_ = true;
+        if (pk.isNone(imspec) || imspec < 0) {  // "scene" alone: empty master layer
+            bg_ = colorImage("#000000");
+            line("setvar __bg = \"" + bg_ + "\"");
+            return;
+        }
+    }
+    size_t n = pk.len(imspec);
+    std::vector<std::string> name;
+    for (int p : pk.seq(pk.item(imspec, 0))) name.push_back(pk.str(p));
+    std::string expression, tag;
+    int atList = -1;
+    if (n >= 6) {
+        if (!pk.isNone(pk.item(imspec, 1))) expression = pk.str(pk.item(imspec, 1));
+        if (!pk.isNone(pk.item(imspec, 2))) tag = pk.str(pk.item(imspec, 2));
+        atList = pk.item(imspec, 3);
+        std::string layer = pk.str(pk.item(imspec, 4));
+        if (!layer.empty() && layer != "master") unsupported("layer", layer);
+    } else if (n >= 2) {
+        atList = pk.item(imspec, 1);
+    }
+    if (!pk.isNone(pk.attr(node, "atl")) && pk.attr(node, "atl") >= 0) unsupported("ATL animation (ignored)", "");
+    const ImageDef* def = nullptr;
+    ImageDef exprDef;
+    if (!expression.empty()) {
+        std::string s;
+        if (literalString(expression, s) && (findFile(s) || findFile("images/" + s))) {
+            exprDef.file = toLower(normPath(findFile(s) ? s : "images/" + s));
+            exprDef.name = {tag.empty() ? exprDef.file : tag};
+            def = &exprDef;
+            if (tag.empty()) tag = exprDef.file;
+        } else {
+            unsupported("show expression", expression);
+            return;
+        }
+    } else {
+        if (name.empty()) return;
+        if (tag.empty()) tag = name[0];
+        if (name.size() == 1 && name[0] == "black") {
+            exprDef.color = "#000000";
+            exprDef.name = name;
+            def = &exprDef;
+        } else if (!resolveImage(name, name[0], def)) {
+            std::string full;
+            for (auto& p : name) full += (full.empty() ? "" : " ") + p;
+            unsupported("image not found", full);
+            return;
+        }
+    }
+    attrs_[tag] = std::vector<std::string>(def->name.begin() + (def->name.empty() ? 0 : 1), def->name.end());
+
+    if (scene || tag == lastSceneTag_) {
+        if (scene) lastSceneTag_ = tag;
+        bg_ = bgPath(*def);
+        line("setvar __bg = \"" + bg_ + "\"");
+        dirtyFull_ = true;
+        return;
+    }
+    std::string file = fgPath(*def);
+    if (file.empty()) return;
+
+    // position from the at list
+    std::string pos;
+    for (int a : pk.seq(atList)) pos = trim(pk.str(a));
+    if (pos.empty()) pos = spritePos_.count(tag) ? spritePos_[tag] : "center";
+    spritePos_[tag] = pos;
+    double xa = 0.5, ya = 1.0;
+    bool off = false;
+    if (pos == "left") xa = 0;
+    else if (pos == "right") xa = 1;
+    else if (pos == "center") xa = 0.5;
+    else if (pos == "truecenter") ya = 0.5;
+    else if (pos == "topleft") xa = 0, ya = 0;
+    else if (pos == "topright") xa = 1, ya = 0;
+    else if (pos == "top") ya = 0;
+    else if (pos == "offscreenleft" || pos == "offscreenright") off = true;
+    else unsupported("position transform (centered instead)", pos);
+    int iw = 0, ih = 0;
+    if (!def->file.empty() && !imageSize(def->file, iw, ih)) unsupported("image size unknown", def->file);
+    Sprite sp;
+    sp.tag = tag;
+    sp.file = file;
+    sp.x = off ? (pos == "offscreenleft" ? -iw : w_) : (int)lround((w_ - iw) * xa);
+    sp.y = (int)lround((h_ - ih) * ya);
+    int k = slotFor(tag);
+    line(strf("setvar __i%d = \"%s\"", k, file.c_str()));
+    line(strf("setvar __x%d = %d", k, sp.x));
+    line(strf("setvar __y%d = %d", k, sp.y));
+    line(strf("setvar __v%d = 1", k));
+    bool replaced = false;
+    for (auto& s : sprites_)
+        if (s.tag == tag) {
+            s = sp;
+            replaced = true;
+        }
+    if (!replaced) sprites_.push_back(sp);
+    if (!known_ || replaced) dirtyFull_ = true;
+    else pendingAdds_.push_back(sp);
+}
+
+void Converter::hide(Pickle& pk, int node) {
+    int imspec = pk.attr(node, "imspec");
+    std::vector<std::string> name;
+    for (int p : pk.seq(pk.item(imspec, 0))) name.push_back(pk.str(p));
+    std::string tag;
+    if (pk.len(imspec) >= 6 && !pk.isNone(pk.item(imspec, 2))) tag = pk.str(pk.item(imspec, 2));
+    if (tag.empty() && !name.empty()) tag = name[0];
+    if (tag.empty()) return;
+    if (tag == lastSceneTag_) {
+        bg_ = colorImage("#000000");
+        line("setvar __bg = \"" + bg_ + "\"");
+        dirtyFull_ = true;
+        return;
+    }
+    line(strf("setvar __v%d = 0", slotFor(tag)));
+    for (size_t i = 0; i < sprites_.size(); i++)
+        if (sprites_[i].tag == tag) sprites_.erase(sprites_.begin() + i--);
+    for (size_t i = 0; i < pendingAdds_.size(); i++)
+        if (pendingAdds_[i].tag == tag) pendingAdds_.erase(pendingAdds_.begin() + i--);
+    dirtyFull_ = true;
+}
+
+// ---------------------------------------------------------------- conditions
+
+int addCond(std::vector<CondExpr>& v, const CondExpr& c) {
+    v.push_back(c);
+    return (int)v.size() - 1;
+}
+
+static std::vector<CondExpr> gCond;  // scratch, reset per condition
+
+int Converter::parseOperand(const std::vector<Tok>& t, size_t& i, std::string& out) {
+    if (i >= t.size()) return 0;
+    const Tok& k = t[i];
+    if (k.t == Tok::NAME) {
+        if (k.s == "True") out = "1";
+        else if (k.s == "False" || k.s == "None") out = "0";
+        else out = varName(k.s);
+        i++;
+        if (i < t.size() && (t[i].s == "(" || t[i].s == "[")) return 0;  // call / index
+        return 1;
+    }
+    if (k.t == Tok::NUM) {
+        if (k.s.find('.') != std::string::npos) return 0;
+        out = k.s;
+        i++;
+        return 1;
+    }
+    if (k.t == Tok::OP && k.s == "-" && i + 1 < t.size() && t[i + 1].t == Tok::NUM) {
+        out = "-" + t[i + 1].s;
+        i += 2;
+        return 1;
+    }
+    if (k.t == Tok::STR) {
+        if (k.s.find('"') != std::string::npos) return 0;
+        out = "\"" + k.s + "\"";
+        i++;
+        return 2;  // string
+    }
+    return 0;
+}
+
+// level 0 = or, 1 = and, 2 = not, 3 = comparison
+int Converter::parseCond(const std::vector<Tok>& t, size_t& i, int level) {
+    if (level == 0 || level == 1) {
+        const char* kw = level == 0 ? "or" : "and";
+        int l = parseCond(t, i, level + 1);
+        if (l < 0) return -1;
+        while (i < t.size() && t[i].t == Tok::NAME && t[i].s == kw) {
+            i++;
+            int r = parseCond(t, i, level + 1);
+            if (r < 0) return -1;
+            CondExpr c;
+            c.t = level == 0 ? CondExpr::OR : CondExpr::AND;
+            c.l = l;
+            c.r = r;
+            l = addCond(gCond, c);
+        }
+        return l;
+    }
+    if (level == 2) {
+        if (i < t.size() && t[i].t == Tok::NAME && t[i].s == "not") {
+            i++;
+            int x = parseCond(t, i, 2);
+            if (x < 0) return -1;
+            CondExpr c;
+            c.t = CondExpr::NOT;
+            c.l = x;
+            return addCond(gCond, c);
+        }
+        return parseCond(t, i, 3);
+    }
+    if (i < t.size() && t[i].s == "(") {
+        i++;
+        int x = parseCond(t, i, 0);
+        if (x < 0 || i >= t.size() || t[i].s != ")") return -1;
+        i++;
+        return x;
+    }
+    CondExpr c;
+    c.t = CondExpr::CMP;
+    int ka = parseOperand(t, i, c.a);
+    if (!ka) return -1;
+    std::string op;
+    if (i < t.size()) {
+        const std::string& s = t[i].s;
+        if (s == "==" || s == "!=" || s == "<" || s == ">" || s == "<=" || s == ">=") op = s;
+        else if (t[i].t == Tok::NAME && s == "is") {
+            op = "==";
+            if (i + 1 < t.size() && t[i + 1].s == "not") {
+                op = "!=";
+                i++;
+            }
+        }
+    }
+    if (op.empty()) {
+        if (c.a == "1" || c.a == "0") {
+            c.t = CondExpr::CONST;
+            c.value = c.a == "1";
+            return addCond(gCond, c);
+        }
+        // truthiness: unset variables are 0 in VNDS
+        c.op = "!=";
+        c.b = "0";
+        return addCond(gCond, c);
+    }
+    i++;
+    c.op = op;
+    int kb = parseOperand(t, i, c.b);
+    if (!kb) return -1;
+    if (ka == 2 && kb != 2) std::swap(c.a, c.b);  // VNDS needs a single token on the left
+    if (ka == 2) {
+        if (c.op == "<") c.op = ">";
+        else if (c.op == ">") c.op = "<";
+        else if (c.op == "<=") c.op = ">=";
+        else if (c.op == ">=") c.op = "<=";
+    }
+    return addCond(gCond, c);
+}
+
+// Sets `flag` to 1 if the expression is true, else 0.
+void Converter::emitCond(int e, const std::string& flag) {
+    const CondExpr c = gCond[e];
+    switch (c.t) {
+        case CondExpr::CMP:
+            line("setvar " + flag + " = 0");
+            line("if " + c.a + " " + c.op + " " + c.b);
+            line("setvar " + flag + " = 1");
+            line("fi");
+            break;
+        case CondExpr::CONST:
+            line(strf("setvar %s = %d", flag.c_str(), c.value ? 1 : 0));
+            break;
+        case CondExpr::AND:
+        case CondExpr::OR:
+            emitCond(c.l, flag);
+            line("if " + flag + (c.t == CondExpr::AND ? " == 1" : " == 0"));
+            emitCond(c.r, flag);
+            line("fi");
+            break;
+        case CondExpr::NOT:
+            emitCond(c.l, flag);
+            line("setvar " + flag + " - 1");
+            line("if " + flag + " == -1");
+            line("setvar " + flag + " = 1");
+            line("fi");
+            break;
+        default:
+            line("setvar " + flag + " = 0");
+    }
+}
+
+// Emits whatever is needed and returns the "if ..." line that opens the true branch.
+bool Converter::compileCond(const std::string& expr, std::string& ifLine) {
+    gCond.clear();
+    auto t = lex(expr);
+    size_t i = 0;
+    int e = parseCond(t, i, 0);
+    if (e < 0 || i != t.size()) {
+        unsupported("condition (treated as false)", expr);
+        ifLine = "if 1 == 0";
+        return false;
+    }
+    const CondExpr& c = gCond[e];
+    if (c.t == CondExpr::CMP) {
+        ifLine = "if " + c.a + " " + c.op + " " + c.b;
+    } else if (c.t == CondExpr::CONST) {
+        ifLine = c.value ? "if 1 == 1" : "if 1 == 0";
+    } else if (c.t == CondExpr::NOT && gCond[c.l].t == CondExpr::CMP && gCond[c.l].op == "!=" && gCond[c.l].b == "0") {
+        ifLine = "if " + gCond[c.l].a + " == 0";
+    } else {
+        emitCond(e, "__f");
+        ifLine = "if __f == 1";
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- statements
+
+void Converter::jumpTo(const std::string& label) {
+    flushVisuals(0);
+    auto it = labelFile_.find(label);
+    if (it == labelFile_.end()) {
+        unsupported("jump to unknown label (game ends)", label);
+        line("jump main.scr __end");
+        return;
+    }
+    st_.jumps++;
+    if (it->second == scr_) line("goto " + label);
+    else line("jump " + it->second + " " + label);
+}
+
+// VNDS has no call stack: return points live in __rfN / __rlN, __sp is the depth.
+void Converter::callLabel(const std::string& label) {
+    flushVisuals(0);
+    auto it = labelFile_.find(label);
+    if (it == labelFile_.end()) {
+        unsupported("call of unknown label (skipped)", label);
+        return;
+    }
+    st_.calls++;
+    std::string ret = strf("__cr%d", ++counter_);
+    line("setvar __sp + 1");
+    for (int d = 1; d <= kMaxCallDepth; d++) {
+        line(strf("if __sp == %d", d));
+        line(strf("setvar __rf%d = \"%s\"", d, scr_.c_str()));
+        line(strf("setvar __rl%d = \"%s\"", d, ret.c_str()));
+        line("fi");
+    }
+    line("jump " + it->second + " " + label);
+    line("label " + ret);
+    forgetView();
+}
+
+void Converter::say(Pickle& pk, int node) {
+    std::string who = pk.str(pk.attr(node, "who"));
+    std::string what = pk.str(pk.attr(node, "what"));
+    // say attributes:  e happy "Hello"  -> show the speaker's image with those attributes
+    int attrs = pk.attr(node, "attributes");
+    if (!who.empty() && pk.len(attrs) > 0) {
+        auto c = chars_.find(who);
+        if (c != chars_.end() && !c->second.image.empty()) {
+            std::vector<std::string> name = {c->second.image};
+            for (int a : pk.seq(attrs)) name.push_back(pk.str(a));
+            const ImageDef* d = nullptr;
+            bool visible = false;
+            for (auto& s : sprites_)
+                if (s.tag == name[0]) visible = true;
+            if (resolveImage(name, name[0], d) && (visible || !known_)) {
+                attrs_[name[0]] = std::vector<std::string>(d->name.begin() + 1, d->name.end());
+                std::string file = fgPath(*d);
+                int k = slotFor(name[0]);
+                line(strf("setvar __i%d = \"%s\"", k, file.c_str()));
+                for (auto& s : sprites_)
+                    if (s.tag == name[0]) s.file = file;
+                dirtyFull_ = true;
+            }
+        }
+    }
+    flushVisuals(0);
+    std::string text = convertText(what);
+    std::string speaker;
+    if (!who.empty() && who != "narrator" && who != "extend") {
+        auto c = chars_.find(who);
+        if (c != chars_.end()) speaker = convertText(c->second.name);
+        else if (who[0] == '"' || who[0] == '\'') {
+            std::string s;
+            if (literalString(who, s)) speaker = convertText(s);
+        } else {
+            speaker = who;  // unknown character object: show its variable name
+            unsupported("unknown speaker", who);
+        }
+    }
+    if (who == "extend") unsupported("extend (shown as a new line)", what);
+    std::string l = speaker.empty() ? text : speaker + ": " + text;
+    if (!l.empty() && (l[0] == '~' || l[0] == '!' || l[0] == '@')) l = " " + l;
+    line("text " + l);
+    st_.says++;
+}
+
+void Converter::menu(Pickle& pk, int node) {
+    flushVisuals(0);
+    st_.menus++;
+    int id = ++counter_;
+    std::vector<std::string> opts;
+    std::vector<int> blocks;
+    std::string caption;
+    if (!pk.isNone(pk.attr(node, "set")) && pk.attr(node, "set") >= 0) unsupported("menu set", "");
+    for (int it : pk.seq(pk.attr(node, "items"))) {
+        std::string label = pk.str(pk.item(it, 0));
+        std::string cond = trim(pk.str(pk.item(it, 1)));
+        int blk = pk.item(it, 2);
+        if (pk.isNone(blk)) {
+            caption = label;
+            continue;
+        }
+        if (!cond.empty() && cond != "True") unsupported("menu choice condition (always shown)", cond);
+        std::string o = convertText(label);
+        std::replace(o.begin(), o.end(), '|', '/');
+        opts.push_back(o);
+        blocks.push_back(blk);
+    }
+    if (!caption.empty()) line("text @" + convertText(caption));
+    std::string c;
+    for (auto& o : opts) c += (c.empty() ? "" : "|") + o;
+    line("choice " + c);
+    std::string mv = strf("__m%d", id);
+    line("setvar " + mv + " = selected");
+    for (size_t i = 0; i < blocks.size(); i++) {
+        line(strf("if %s == %d", mv.c_str(), (int)i + 1));
+        forgetView();
+        block(pk, blocks[i]);
+        flushVisuals(0);
+        line("fi");
+    }
+    forgetView();
+}
+
+void Converter::ifStmt(Pickle& pk, int node) {
+    flushVisuals(0);
+    std::string taken = strf("__c%d", ++counter_);
+    int entries = pk.attr(node, "entries");
+    size_t n = pk.len(entries);
+    if (n > 1) line("setvar " + taken + " = 0");
+    for (size_t i = 0; i < n; i++) {
+        int e = pk.item(entries, i);
+        std::string cond = trim(pk.pyCode(pk.item(e, 0)));
+        int blk = pk.item(e, 1);
+        if (i > 0) line("if " + taken + " == 0");
+        std::string ifl;
+        compileCond(cond, ifl);
+        line(ifl);
+        if (n > 1) line("setvar " + taken + " = 1");
+        bool wasKnown = known_;
+        std::string bg = bg_;
+        std::vector<Sprite> sp = sprites_;
+        block(pk, blk);
+        flushVisuals(0);
+        known_ = wasKnown;
+        bg_ = bg;
+        sprites_ = sp;
+        line("fi");
+        if (i > 0) line("fi");
+    }
+    forgetView();
+}
+
+void Converter::whileStmt(Pickle& pk, int node) {
+    flushVisuals(0);
+    std::string top = strf("__w%d", ++counter_);
+    forgetView();
+    line("label " + top);
+    std::string ifl;
+    compileCond(trim(pk.pyCode(pk.attr(node, "condition"))), ifl);
+    line(ifl);
+    block(pk, pk.attr(node, "block"));
+    flushVisuals(0);
+    line("goto " + top);
+    line("fi");
+    forgetView();
+}
+
+bool Converter::assignment(const std::string& l) {
+    auto t = lex(l);
+    if (t.size() < 3 || t[0].t != Tok::NAME) return false;
+    std::string op = t[1].s;
+    if (op != "=" && op != "+=" && op != "-=") return false;
+    bool global = startsWith(t[0].s, "persistent.");
+    if (t[0].s.find('.') != std::string::npos && !global && !startsWith(t[0].s, "store.")) return false;
+    std::string v = varName(t[0].s);
+    const char* cmd = global ? "gsetvar" : "setvar";
+    size_t i = 2;
+    std::string a;
+    int ka = parseOperand(t, i, a);
+    if (!ka) return false;
+    if (i == t.size()) {
+        line(strf("%s %s %c %s", cmd, v.c_str(), op[0], a.c_str()));
+        return true;
+    }
+    // x = y + 1 / x = x - 2
+    if (op == "=" && i + 2 <= t.size() && (t[i].s == "+" || t[i].s == "-")) {
+        char o = t[i].s[0];
+        size_t j = i + 1;
+        std::string b;
+        int kb = parseOperand(t, j, b);
+        if (!kb || j != t.size()) return false;
+        if (a != v) line(strf("%s %s = %s", cmd, v.c_str(), a.c_str()));
+        line(strf("%s %s %c %s", cmd, v.c_str(), o, b.c_str()));
+        return true;
+    }
+    return false;
+}
+
+void Converter::python(const std::string& code) {
+    for (auto& raw : split(code, '\n')) {
+        std::string l = trim(raw);
+        if (l.empty() || l[0] == '#') continue;
+        if (assignment(l)) continue;
+        auto t = lex(l);
+        if (t.size() >= 3 && t[0].s == "renpy.pause" && t[1].s == "(") {
+            flushVisuals(0);
+            if (t[2].t == Tok::NUM) line(strf("delay %d", (int)lround(atof(t[2].s.c_str()) * 60)));
+            else line("text !");
+            continue;
+        }
+        if (t.size() >= 3 && (t[0].s == "renpy.music.play" || t[0].s == "renpy.sound.play") && t[1].s == "(") {
+            std::string args = l.substr(l.find('(') + 1);
+            std::string p = audioPath(args.substr(0, args.find_first_of(",)")));
+            if (!p.empty()) line(t[0].s == "renpy.music.play" ? "music " + p : "sound " + p + " 1");
+            continue;
+        }
+        if (t.size() >= 2 && (t[0].s == "renpy.music.stop" || t[0].s == "renpy.sound.stop")) {
+            line(t[0].s == "renpy.music.stop" ? "music ~" : "sound ~");
+            continue;
+        }
+        unsupported("python", l);
+    }
+}
+
+void Converter::userStatement(Pickle& pk, int node) {
+    std::string l = trim(pk.str(pk.attr(node, "line")));
+    auto t = lex(l);
+    if (t.empty()) return;
+    const std::string& w = t[0].s;
+    if ((w == "play" || w == "queue") && t.size() >= 3) {
+        std::string ch = t[1].s;
+        // file expression ends where keyword options start
+        size_t start = l.find(ch) + ch.size();
+        std::string rest = l.substr(start);
+        size_t cut = std::string::npos;
+        for (const char* kw : {" fadein", " fadeout", " loop", " noloop", " if_changed", " volume", " channel"}) {
+            size_t p = rest.find(kw);
+            if (p != std::string::npos && p < cut) cut = p;
+        }
+        std::string expr = trim(rest.substr(0, cut));
+        bool loop = rest.find(" loop") != std::string::npos && rest.find(" noloop") == std::string::npos;
+        std::string p = audioPath(expr);
+        if (p.empty()) return;
+        if (w == "queue") unsupported("queue (played at once)", l);
+        if (ch == "music") line("music " + p);
+        else {
+            if (ch != "sound" && ch != "audio" && ch != "voice") unsupported("audio channel (played as sound)", ch);
+            line("sound " + p + (loop ? " -1" : " 1"));
+        }
+        return;
+    }
+    if (w == "voice" && t.size() >= 2) {
+        if (t[1].s == "sustain") return;
+        std::string p = audioPath(trim(l.substr(5)));
+        if (!p.empty()) line("sound " + p + " 1");
+        return;
+    }
+    if (w == "stop" && t.size() >= 2) {
+        line(t[1].s == "music" ? "music ~" : "sound ~");
+        return;
+    }
+    if (w == "pause") {
+        flushVisuals(0);
+        if (t.size() >= 2 && t[1].t == Tok::NUM) line(strf("delay %d", (int)lround(atof(t[1].s.c_str()) * 60)));
+        else line("text !");
+        return;
+    }
+    if (w == "window" || w == "nvl" || w == "rpy" || w == "translate") return;
+    unsupported("statement", l);
+}
+
+void Converter::stmt(Pickle& pk, int node, int nextNode) {
+    std::string k = pk.shortName(node);
+    curLine_ = (int)pk.integer(pk.attr(node, "linenumber"));
+    if (k == "Say" || k == "TranslateSay") {
+        say(pk, node);
+    } else if (k == "Label") {
+        flushVisuals(0);
+        forgetView();
+        std::string name = pk.str(pk.attr(node, "name"));
+        line("label " + name);
+        st_.labels++;
+        if (!pk.isNone(pk.attr(node, "parameters")) && pk.attr(node, "parameters") >= 0)
+            unsupported("label parameters", name);
+        block(pk, pk.attr(node, "block"));
+    } else if (k == "Scene") {
+        showScene(pk, node, true);
+    } else if (k == "Show") {
+        showScene(pk, node, false);
+    } else if (k == "Hide") {
+        hide(pk, node);
+    } else if (k == "With") {
+        std::string e = pk.str(pk.attr(node, "expr"));
+        flushVisuals(transitionFrames(e));
+    } else if (k == "Jump") {
+        std::string target = pk.str(pk.attr(node, "target"));
+        if (pk.truthy(pk.attr(node, "expression"))) {
+            unsupported("jump expression", target);
+            return;
+        }
+        if (!target.empty() && target[0] == '.') target = pk.str(pk.attr(node, "global_label")) + target;
+        jumpTo(target);
+    } else if (k == "Call") {
+        std::string target = pk.str(pk.attr(node, "label"));
+        if (pk.truthy(pk.attr(node, "expression"))) {
+            unsupported("call expression", target);
+            return;
+        }
+        if (!target.empty() && target[0] == '.') target = pk.str(pk.attr(node, "global_label")) + target;
+        if (!pk.isNone(pk.attr(node, "arguments")) && pk.attr(node, "arguments") >= 0) unsupported("call arguments", target);
+        callLabel(target);
+    } else if (k == "Return") {
+        flushVisuals(0);
+        line("goto __return");
+    } else if (k == "Menu") {
+        menu(pk, node);
+    } else if (k == "If") {
+        ifStmt(pk, node);
+    } else if (k == "While") {
+        whileStmt(pk, node);
+    } else if (k == "Python") {
+        python(pk.pyCode(pk.attr(node, "code")));
+    } else if (k == "UserStatement") {
+        userStatement(pk, node);
+    } else if (k == "Translate") {
+        block(pk, pk.attr(node, "block"));
+    } else if (k == "Pass" || k == "EndTranslate" || k == "Init" || k == "Image" || k == "Define" || k == "Default" ||
+               k == "Transform" || k == "Screen" || k == "Style" || k == "EarlyPython" || k == "Testcase" ||
+               k == "TranslateBlock" || k == "TranslateEarlyBlock" || k == "TranslateString" ||
+               k == "TranslatePython" || k == "RPY") {
+        // definitions are handled in the first pass / nothing to do at runtime
+    } else {
+        unsupported("statement " + k, "");
+    }
+    (void)nextNode;
+}
+
+void Converter::block(Pickle& pk, int list) {
+    const std::vector<int>& v = pk.seq(list);
+    for (size_t i = 0; i < v.size(); i++) stmt(pk, v[i], i + 1 < v.size() ? v[i + 1] : -1);
+}
+
+void Converter::translateFile(Pickle& pk, int stmts, const std::string& scr) {
+    out_.clear();
+    scr_ = scr;
+    forgetView();
+    line("# converted from Ren'Py: " + srcFile_);
+    block(pk, stmts);
+    flushVisuals(0);
+    // falling off the end of a file returns (or ends the game)
+    line("label __return");
+    line("if __sp <= 0");
+    line("jump main.scr __end");
+    line("fi");
+    for (int d = 1; d <= kMaxCallDepth; d++) {
+        line(strf("if __sp == %d", d));
+        line("setvar __sp - 1");
+        line(strf("jump $__rf%d $__rl%d", d, d));
+        line("fi");
+    }
+    line("jump main.scr __end");
+}
+
+// ---------------------------------------------------------------- driver
+
+bool Converter::run(const std::string& gamePathIn, const std::string& outDir) {
+    std::string gamePath = normPath(gamePathIn);
+    while (gamePath.size() > 1 && gamePath.back() == '/') gamePath.pop_back();
+    std::string gameDir = dirExists(joinPath(gamePath, "game")) ? joinPath(gamePath, "game") : gamePath;
+    if (!scanGame(gameDir)) {
+        st_.error = "no files in " + gameDir;
+        return false;
+    }
+    // scripts: compiled .rpyc outside renpy/ and tl/
+    std::vector<std::string> scripts;
+    int sourceOnly = 0;
+    for (auto& kv : files_) {
+        const std::string& p = kv.first;
+        if (startsWith(p, "renpy/") || startsWith(p, "tl/") || p.find("/tl/") != std::string::npos) continue;
+        std::string e = fileExt(p);
+        if (e == "rpyc") scripts.push_back(p);
+        else if (e == "rpy" && !files_.count(p + "c")) sourceOnly++;
+    }
+    if (sourceOnly) notes_.push_back(strf("%d .rpy file(s) without .rpyc were not read (source scripts are not supported yet)", sourceOnly));
+    if (scripts.empty()) {
+        st_.error = "no compiled scripts (.rpyc) found";
+        return false;
+    }
+    autoImages();
+
+    // pass 1: load every script, collect definitions and labels
+    struct Loaded {
+        std::string path, scr;
+        std::unique_ptr<Pickle> pk;
+        int stmts = -1;
+    };
+    std::vector<Loaded> loaded;
+    std::set<std::string> scrNames;
+    for (size_t i = 0; i < scripts.size(); i++) {
+        if (!tick("reading scripts", (int)i, (int)scripts.size())) {
+            st_.error = "cancelled";
+            return false;
+        }
+        std::vector<uint8_t> data;
+        const GameFile* f = findFile(scripts[i]);
+        std::string err;
+        std::unique_ptr<Pickle> pk(new Pickle());
+        if (!f || !readFile(*f, data) || !loadRpyc(data, *pk, &err)) {
+            notes_.push_back("cannot read " + scripts[i] + ": " + err);
+            continue;
+        }
+        st_.scripts++;
+        int stmts = pk->item(pk->root(), 1);
+        Loaded L;
+        L.path = f->path;
+        L.stmts = stmts;
+        std::string scr = sanitizeName(stripExt(f->path));
+        std::replace(scr.begin(), scr.end(), '/', '_');
+        if (scr == "main") scr = "rp_main";
+        while (scrNames.count(scr + ".scr")) scr += "_";
+        L.scr = scr + ".scr";
+        srcFile_ = f->path;
+        for (int n : pk->seq(stmts)) collectDefs(*pk, n);
+        if (!collectLabels(*pk, stmts, L.scr)) continue;  // definitions only (options, gui, screens)
+        scrNames.insert(L.scr);
+        L.pk = std::move(pk);
+        loaded.push_back(std::move(L));
+    }
+    if (!labelFile_.count("start")) {
+        st_.error = "label 'start' not found";
+        return false;
+    }
+    if (w_ <= 0 || h_ <= 0) {
+        w_ = 1280;
+        h_ = 720;
+        notes_.push_back("resolution not found, assuming 1280x720");
+    }
+    st_.width = w_;
+    st_.height = h_;
+    if (st_.title.empty()) st_.title = baseName(gamePath);
+
+    // pass 2: translate
+    std::string scriptDir = joinPath(outDir, "script");
+    makeDirs(scriptDir);
+    for (size_t i = 0; i < loaded.size(); i++) {
+        if (!tick("converting scripts", (int)i, (int)loaded.size())) {
+            st_.error = "cancelled";
+            return false;
+        }
+        srcFile_ = loaded[i].path;
+        translateFile(*loaded[i].pk, loaded[i].stmts, loaded[i].scr);
+        if (!writeWholeFile(joinPath(scriptDir, loaded[i].scr), out_.data(), out_.size())) {
+            st_.error = "cannot write " + loaded[i].scr;
+            return false;
+        }
+        st_.scrFiles++;
+        loaded[i].pk.reset();
+    }
+    srcFile_.clear();
+    std::string mainScr = "# Ren'Py import: entry point\nsetvar __sp = 0\nsetvar __bg = \"" + colorImage("#000000") + "\"\n";
+    for (auto& l : initLines_) mainScr += l + "\n";
+    mainScr += "jump " + labelFile_["start"] + " start\nlabel __end\n";
+    writeWholeFile(joinPath(scriptDir, "main.scr"), mainScr.data(), mainScr.size());
+
+    if (!copyAssets(outDir)) {
+        if (st_.error.empty()) st_.error = "cancelled";
+        return false;
+    }
+    std::string info = "title=" + st_.title + "\n";
+    writeWholeFile(joinPath(outDir, "info.txt"), info.data(), info.size());
+    std::string img = strf("width=%d\nheight=%d\n", w_, h_);
+    writeWholeFile(joinPath(outDir, "img.ini"), img.data(), img.size());
+    writeReport(outDir);
+    tick("done", 1, 1);
+    return true;
+}
+
+}  // namespace
+
+bool importRenpy(const std::string& gamePath, const std::string& outDir, RenpyImportStats& stats,
+                 RenpyProgressFn progress, void* user) {
+    stats = RenpyImportStats();
+    Converter c(stats, progress, user);
+    bool ok = c.run(gamePath, outDir);
+    if (!ok && stats.error.empty()) stats.error = "import failed";
+    return ok;
+}
+
+bool looksLikeRenpy(const std::string& path) {
+    std::string g = dirExists(joinPath(path, "game")) ? joinPath(path, "game") : path;
+    for (auto& f : listDir(g, false, true)) {
+        std::string e = fileExt(f);
+        if (e == "rpa" || e == "rpyc") return true;
+    }
+    return false;
+}
+
+}  // namespace vn
