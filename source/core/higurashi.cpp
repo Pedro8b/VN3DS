@@ -14,6 +14,9 @@ namespace vn {
 // ---------------------------------------------------------------------------
 // helpers
 
+// Save variable holding the choices made in the current script ("0,2,1").
+static const char* const kChoiceKey = "__vn3ds_choices";
+
 static HigurashiEngine* eng(lua_State* L) { return (HigurashiEngine*)lua_touserdata(L, lua_upvalueindex(1)); }
 
 static std::string argStr(lua_State* L, int i) {
@@ -112,6 +115,7 @@ TRUE = true
 FALSE = false
 TEXTMODE_NVL = 0
 TEXTMODE_ADV = 1
+SelectResult = "SelectResult"
 function CallScript(name)
   local f = _LoadScriptChunk(name)
   if f then
@@ -171,10 +175,22 @@ BIND(SetGlobalFlag, lFlag(L, true, true))
 BIND(GetLocalFlag, lFlag(L, false, false))
 BIND(SetLocalFlag, lFlag(L, false, true))
 BIND(_LoadScriptChunk, lLoadScriptChunk(L))
+BIND(Select, lSelect(L))
+BIND(LoadValueFromLocalWork, lLoadValue(L))
 
 static int f_noop(lua_State*) { return 0; }
+// Called (once per name) when a script looks up an engine function VN3DS doesn't
+// implement. The call then does nothing and returns 0; log where it happened so
+// missing features show up in log.txt.
 static int f_Unknown(lua_State* L) {
-    logf(LOG_INFO, "higurashi: unimplemented function %s (ignored)", lua_tostring(L, 1));
+    const char* name = lua_tostring(L, 1);
+    lua_Debug ar;
+    // level 0 = this function, 1 = the __index handler, 2 = the script
+    if (lua_getstack(L, 2, &ar) && lua_getinfo(L, "Sl", &ar) && ar.currentline > 0)
+        logf(LOG_WARN, "higurashi: unimplemented function %s (%s:%d), calls are ignored and return 0",
+             name ? name : "?", ar.short_src, ar.currentline);
+    else
+        logf(LOG_WARN, "higurashi: unimplemented function %s, calls are ignored and return 0", name ? name : "?");
     return 0;
 }
 
@@ -220,6 +236,8 @@ static const struct {
     {"SetLocalFlag", f_SetLocalFlag},
     {"_LoadScriptChunk", f__LoadScriptChunk},
     {"_Unknown", f_Unknown},
+    {"Select", f_Select},
+    {"LoadValueFromLocalWork", f_LoadValueFromLocalWork},
     // known no-ops (window / input / font settings that don't matter on the 3DS)
     {"DisableWindow", f_noop},
     {"EnableWindow", f_noop},
@@ -363,6 +381,7 @@ bool HigurashiEngine::loadScript(const std::string& name) {
     }
     file_ = name;
     textPos_ = 0;
+    choiceLog_.clear();
     state_ = RUNNING;
     logf(LOG_INFO, "higurashi: running %s", name.c_str());
     return true;
@@ -462,6 +481,19 @@ void HigurashiEngine::appendText(const std::string& s) {
     else host_.appendInline(s);
 }
 
+void HigurashiEngine::finishReplay() {
+    replaying_ = false;
+    host_.clearText(true);
+    for (auto& p : page_) host_.appendInline(p.second);
+    page_.clear();
+    for (int ch = 0; ch < 8; ch++) {
+        if (!replayBgmSet_[ch]) continue;
+        if (replayBgm_[ch].empty()) host_.stopAudio(0, ch, 0);
+        else host_.playAudio(0, ch, replayBgm_[ch], 1.0f, -1);
+    }
+    host_.flushGraphicsFor(0);
+}
+
 // ---------------------------------------------------------------------------
 
 int HigurashiEngine::lOutputLine(lua_State* L, bool all) {
@@ -489,16 +521,7 @@ int HigurashiEngine::lOutputLine(lua_State* L, bool all) {
         if (replaying_) {
             if (textPos_ < replayTarget_) return 0;
             // reached the saved line: show the rebuilt page and continue normally
-            replaying_ = false;
-            host_.clearText(true);
-            for (auto& p : page_) host_.appendInline(p.second);
-            page_.clear();
-            for (int ch = 0; ch < 8; ch++) {
-                if (!replayBgmSet_[ch]) continue;
-                if (replayBgm_[ch].empty()) host_.stopAudio(0, ch, 0);
-                else host_.playAudio(0, ch, replayBgm_[ch], 1.0f, -1);
-            }
-            host_.flushGraphicsFor(0);
+            finishReplay();
         }
         return yieldFor(L, WAIT_INPUT);
     }
@@ -641,6 +664,78 @@ int HigurashiEngine::lLoadScriptChunk(lua_State* L) {
     return 1;
 }
 
+// Select(count, options): shows the first 'count' options and stores the picked
+// index (0-based, like the MangaGamer engine) in the local flag "SelectResult",
+// read back with LoadValueFromLocalWork(SelectResult) or GetLocalFlag.
+// 'options' is a Lua table (filled from 1 or, C-style, from 0); plain string
+// arguments Select(count, "a", "b") and Select({"a", "b"}) are accepted too.
+int HigurashiEngine::lSelect(lua_State* L) {
+    std::vector<std::string> opts;
+    int count = -1, tableArg = 0;
+    if (lua_type(L, 1) == LUA_TTABLE) {
+        tableArg = 1;
+    } else {
+        count = argInt(L, 1, -1);
+        if (lua_type(L, 2) == LUA_TTABLE) tableArg = 2;
+    }
+    if (tableArg) {
+        lua_rawgeti(L, tableArg, 0);
+        int base = lua_isnil(L, -1) ? 1 : 0;
+        lua_pop(L, 1);
+        int n = count >= 0 ? count : (int)lua_objlen(L, tableArg) + (base == 0 ? 1 : 0);
+        for (int i = 0; i < n; i++) {
+            lua_rawgeti(L, tableArg, base + i);
+            const char* t = lua_isstring(L, -1) ? lua_tostring(L, -1) : nullptr;
+            if (!t) {
+                lua_pop(L, 1);
+                break;
+            }
+            opts.push_back(trim(stripTags(t)));
+            lua_pop(L, 1);
+        }
+    } else {
+        for (int i = 2; i <= lua_gettop(L) && (count < 0 || (int)opts.size() < count); i++)
+            if (lua_type(L, i) == LUA_TSTRING) opts.push_back(trim(stripTags(lua_tostring(L, i))));
+    }
+    if (count >= 0 && (int)opts.size() < count)
+        logf(LOG_WARN, "higurashi: Select(%d) got only %u options (%s)", count, (unsigned)opts.size(), file_.c_str());
+    if (opts.empty()) {
+        logf(LOG_WARN, "higurashi: Select without options in %s, ignored", file_.c_str());
+        return 0;
+    }
+    if (replaying_) {
+        if (replayChoicePos_ < replayChoices_.size()) {
+            int pick = replayChoices_[replayChoicePos_++];
+            if (pick < 0 || pick >= (int)opts.size()) pick = 0;
+            choiceLog_.push_back(pick);
+            locals_["SelectResult"] = Variable::ofInt(pick);
+            return 0;
+        }
+        // the save doesn't know this choice (made before choices were recorded):
+        // stop replaying here and let the player pick again
+        finishReplay();
+    }
+    host_.showChoice(opts);
+    return yieldFor(L, WAIT_CHOICE);
+}
+
+void HigurashiEngine::choose(int index) {
+    if (state_ != WAIT_CHOICE) return;
+    choiceLog_.push_back(index);
+    locals_["SelectResult"] = Variable::ofInt(index);
+    state_ = RUNNING;
+}
+
+// LoadValueFromLocalWork(name): reads a local flag (the engine's "local work"
+// area); scripts use it mostly for SelectResult.
+int HigurashiEngine::lLoadValue(lua_State* L) {
+    std::string key = argStr(L, 1);
+    if (key.empty()) key = "SelectResult";
+    auto it = locals_.find(key);
+    lua_pushnumber(L, it == locals_.end() ? 0 : it->second.i);
+    return 1;
+}
+
 // ---------------------------------------------------------------------------
 // navigation & saves
 
@@ -679,6 +774,12 @@ SaveState HigurashiEngine::save() const {
     s.line = -1;
     s.textPos = textPos_;
     s.vars = locals_;
+    s.vars.erase(kChoiceKey);
+    if (!choiceLog_.empty()) {
+        std::string log;
+        for (int c : choiceLog_) log += (log.empty() ? "" : ",") + std::to_string(c);
+        s.vars[kChoiceKey] = Variable::ofStr(log);
+    }
     s.lastText = lastText_;
     return s;
 }
@@ -690,6 +791,14 @@ bool HigurashiEngine::load(const SaveState& s) {
     for (size_t i = 0; i < scripts_.size(); i++)
         if (iequals(scripts_[i], f)) chapterIdx_ = (int)i;
     locals_ = s.vars;
+    replayChoices_.clear();
+    replayChoicePos_ = 0;
+    auto ck = locals_.find(kChoiceKey);
+    if (ck != locals_.end()) {
+        for (auto& c : split(ck->second.s, ','))
+            if (!trim(c).empty()) replayChoices_.push_back(atoi(c.c_str()));
+        locals_.erase(ck);
+    }
     resetPresentation();
     replaying_ = s.textPos > 0;
     replayTarget_ = s.textPos;
