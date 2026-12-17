@@ -177,6 +177,22 @@ struct ImageDef {
     std::vector<std::string> name;  // ("sylvie", "green", "smile")
     std::string file;               // lower-case game path, or
     std::string color;              // "#rrggbb" for Solid / color images
+    double zoom = 1.0;              // from Transform(..., zoom=) / ATL zoom
+};
+
+// ATL reduced to what a still picture needs: properties in order (the last value of
+// each wins, i.e. where an animation ends) and child expressions (displayables or
+// transforms). name "" = expression in value.
+struct AtlInfo {
+    std::vector<std::pair<std::string, std::string>> items;
+    bool animated = false;
+};
+
+// Ren'Py placement: pos and anchor, each a fraction (float) or pixels (int).
+struct Place {
+    double xpos = 0.5, xanchor = 0.5, ypos = 1.0, yanchor = 1.0;
+    bool xposPx = false, xanchorPx = false, yposPx = false, yanchorPx = false;
+    double zoom = 1.0, xoff = 0, yoff = 0;
 };
 
 struct Sprite {
@@ -234,7 +250,7 @@ private:
     // ---- visuals
     bool resolveImage(const std::vector<std::string>& name, const std::string& tag, const ImageDef*& out);
     std::string bgPath(const ImageDef& d);
-    std::string fgPath(const ImageDef& d);
+    std::string fgPath(const ImageDef& d, double zoom);
     int slotFor(const std::string& tag);
     void flushVisuals(int fadeFrames);
     void forgetView();
@@ -255,7 +271,7 @@ private:
         out_ += '\n';
     }
     void unsupported(const std::string& kind, const std::string& detail);
-    std::string assetOut(int cat, const std::string& lowerPath);
+    std::string assetOut(int cat, const std::string& lowerPath, double zoom = 1.0);
     std::string colorImage(const std::string& color);
     bool copyAssets(const std::string& outDir);
     bool writeReport(const std::string& outDir);
@@ -299,7 +315,13 @@ private:
     std::vector<Sprite> pendingAdds_;
     std::map<std::string, std::vector<std::string>> attrs_;  // tag -> last attributes
     std::map<std::string, int> slots_;                       // tag -> runtime slot
-    std::map<std::string, std::string> spritePos_;           // tag -> last position transform
+    std::map<std::string, Place> spritePlace_;               // tag -> last placement
+    std::map<std::string, AtlInfo> transforms_;              // user transforms by name
+    void atlFromValue(Pickle& pk, int v, AtlInfo& out);
+    void atlFromNode(Pickle& pk, int node, AtlInfo& out, int depth);
+    void applyAtl(Place& p, const AtlInfo& a, int depth);
+    void applyAt(Place& p, const std::string& expr, int depth);
+    bool applyProp(Place& p, const std::string& name, const std::string& value);
 
     // output assets: (cat, game path) -> output relative path
     std::map<std::pair<int, std::string>, std::string> assets_;
@@ -317,7 +339,7 @@ private:
     double scale_ = 1.0;  // picture scale (game -> output)
     bool resize() const { return opt_.maxWidth > 0 && opt_.maxHeight > 0; }
     int sc(double v) const { return (int)lround(v * scale_); }
-    bool convertImage(const GameFile& f, int cat, const std::string& dst);
+    bool convertImage(const GameFile& f, int cat, const std::string& dst, double zoom);
 };
 
 // ---------------------------------------------------------------- input
@@ -447,8 +469,14 @@ void Converter::defineImage(const std::vector<std::string>& name, const std::str
         unsupported("image (no file)", toLower(name[0]) + ": " + code.substr(0, 60));
         return;
     }
-    if (!t.empty() && t[0].t == Tok::NAME && t[0].s != "Image" && t[0].s != "Solid" && t[0].s != "_")
+    if (!t.empty() && t[0].t == Tok::NAME && t[0].s != "Image" && t[0].s != "Solid" && t[0].s != "_" &&
+        t[0].s != "Transform" && t[0].s != "im.FactorScale")
         unsupported("image (approximated)", code.substr(0, 60));
+    for (size_t i = 0; i + 2 < t.size(); i++)
+        if (t[i].t == Tok::NAME && t[i].s == "zoom" && t[i + 1].s == "=" && t[i + 2].t == Tok::NUM)
+            d.zoom = atof(t[i + 2].s.c_str());
+    if (!t.empty() && t[0].s == "im.FactorScale" && t.size() > 4 && t[3].s == "," && t[4].t == Tok::NUM)
+        d.zoom = atof(t[4].s.c_str());
     if (s.size() >= 2 && s[0] == '#') {
         d.color = s;
     } else if (isImageExt(fileExt(s))) {
@@ -470,6 +498,7 @@ void Converter::defineImage(const std::vector<std::string>& name, const std::str
         }
         d.file = r->file;
         d.color = r->color;
+        d.zoom *= r->zoom;
     }
     // explicit definitions replace automatic ones with the same name
     for (auto& i : images_)
@@ -512,6 +541,27 @@ void Converter::defineVar(const std::string& store, const std::string& name, con
         return;
     }
     if (store != "store" && store != "store.persistent") return;
+    if (!t.empty() && t[0].t == Tok::NAME && (t[0].s == "Transform" || t[0].s == "Position") && store == "store") {
+        AtlInfo a;  // define pos = Transform(xalign=.2, yalign=1.0)
+        for (size_t i = 0; i + 2 < t.size(); i++)
+            if (t[i].t == Tok::NAME && t[i + 1].s == "=" && (t[i + 2].t == Tok::NUM || t[i + 2].s == "-" || t[i + 2].s == "(")) {
+                std::string v;
+                size_t j = i + 2;
+                int depth = 0;
+                for (; j < t.size(); j++) {
+                    if (t[j].s == "(") depth++;
+                    if (t[j].s == ")") {
+                        if (depth == 0) break;
+                        depth--;
+                    }
+                    if (t[j].s == "," && depth == 0) break;
+                    v += t[j].s;
+                }
+                a.items.push_back(std::make_pair(t[i].s, v));
+            }
+        transforms_[name] = a;
+        return;
+    }
     if (!t.empty() && t[0].t == Tok::NAME &&
         (t[0].s == "Character" || t[0].s == "ADVCharacter" || t[0].s == "NVLCharacter" || t[0].s == "DynamicCharacter")) {
         Character c;
@@ -605,8 +655,32 @@ void Converter::collectDefs(Pickle& pk, int node) {
         std::vector<std::string> name;
         for (int p : pk.seq(pk.attr(node, "imgname"))) name.push_back(pk.str(p));
         int code = pk.attr(node, "code");
-        if (!pk.isNone(code) && code >= 0) defineImage(name, pk.pyCode(code));
-        else unsupported("image (ATL)", name.empty() ? "?" : name[0]);
+        if (!pk.isNone(code) && code >= 0) {
+            defineImage(name, pk.pyCode(code));
+        } else {
+            // image x: ATL. Use its first picture, scaled by its zoom.
+            AtlInfo a;
+            atlFromValue(pk, pk.attr(node, "atl"), a);
+            std::string pic;
+            Place pl;
+            for (auto& it : a.items) {
+                if (it.first.empty() && pic.empty() && !it.second.empty() && (it.second[0] == '"' || it.second[0] == '\''))
+                    pic = it.second;
+                else if (!it.first.empty()) applyProp(pl, it.first, it.second);
+            }
+            if (pic.empty()) {
+                unsupported("image (ATL without a picture)", name.empty() ? "?" : name[0]);
+            } else {
+                if (a.animated) unsupported("image ATL animation (first frame used)", name.empty() ? "?" : name[0]);
+                size_t before = images_.size();
+                defineImage(name, pl.zoom != 1.0 ? pic.substr(0, pic.size()) + strf(", zoom=%g", pl.zoom) : pic);
+                (void)before;
+            }
+        }
+    } else if (k == "Transform") {
+        AtlInfo a;
+        atlFromValue(pk, pk.attr(node, "atl"), a);
+        transforms_[pk.str(pk.attr(node, "varname"))] = a;
     } else if (k == "Python" || k == "EarlyPython") {
         definePython(pk.pyCode(pk.attr(node, "code")), true);
     }
@@ -628,15 +702,19 @@ void Converter::unsupported(const std::string& kind, const std::string& detail) 
 }
 
 // cat: 0 = background, 1 = foreground, 2 = sound. Returns the path used in the script.
-std::string Converter::assetOut(int cat, const std::string& lowerPath) {
-    auto key = std::make_pair(cat, lowerPath);
+// A zoomed variant of a picture is a separate file (key "path\x01percent").
+std::string Converter::assetOut(int cat, const std::string& lowerPath, double zoom) {
+    int pct = (int)lround(zoom * 100);
+    if (pct <= 0) pct = 100;
+    std::string keyPath = pct == 100 ? lowerPath : lowerPath + "\x01" + std::to_string(pct);
+    auto key = std::make_pair(cat, keyPath);
     auto it = assets_.find(key);
     if (it != assets_.end()) return it->second;
     std::string rel = sanitizeName(lowerPath);
     for (const char* pre : {"images/", "audio/"})
         if (startsWith(rel, pre)) rel = rel.substr(strlen(pre));
-    if (cat < 2 && resize() && isImageExt(fileExt(rel)) && fileExt(rel) != "avif")
-        rel = stripExt(rel) + (cat == 0 ? ".jpg" : ".png");
+    if (cat < 2 && (resize() || pct != 100) && isImageExt(fileExt(rel)) && fileExt(rel) != "avif")
+        rel = stripExt(rel) + (pct != 100 ? "_z" + std::to_string(pct) : "") + (cat == 0 ? ".jpg" : ".png");
     std::string dir = cat == 0 ? "background/" : cat == 1 ? "foreground/" : "sound/";
     std::string cand = rel;
     for (int n = 2; usedOut_.count(dir + cand); n++) cand = stripExt(rel) + "_" + std::to_string(n) + "." + fileExt(rel);
@@ -683,21 +761,28 @@ bool Converter::copyAssets(const std::string& outDir) {
         if (!tick("copying files", done++, total)) return false;
         const std::string dir = kv.first.first == 0 ? "background" : kv.first.first == 1 ? "foreground" : "sound";
         std::string dst = joinPath(joinPath(outDir, dir), kv.second);
-        const GameFile* f = findFile(kv.first.second);
+        std::string src = kv.first.second;
+        double zoom = 1.0;
+        size_t zsep = src.find('\x01');
+        if (zsep != std::string::npos) {
+            zoom = atoi(src.c_str() + zsep + 1) / 100.0;
+            src.resize(zsep);
+        }
+        const GameFile* f = findFile(src);
         std::unique_ptr<Stream> s = f ? openFile(*f) : nullptr;
         if (!s) {
-            unsupported("file missing", kv.first.second);
+            unsupported("file missing", src);
             continue;
         }
         makeDirs(dirName(dst));
-        std::string se = fileExt(kv.first.second);
-        if (kv.first.first < 2 && resize() && isImageExt(se) && se != "avif") {
+        std::string se = fileExt(src);
+        if (kv.first.first < 2 && (resize() || zoom != 1.0) && isImageExt(se) && se != "avif") {
             s.reset();
-            if (convertImage(*f, kv.first.first, dst)) {
+            if (convertImage(*f, kv.first.first, dst, zoom)) {
                 st_.images++;
                 continue;
             }
-            unsupported("image could not be decoded (copied as is)", kv.first.second);
+            unsupported("image could not be decoded (copied as is)", src);
             s = openFile(*f);
         }
         FILE* o = fopen(dst.c_str(), "wb");
@@ -743,13 +828,13 @@ bool Converter::copyAssets(const std::string& outDir) {
 }
 
 // Decodes, scales by scale_ and re-encodes one picture (JPEG for backgrounds, PNG for sprites).
-bool Converter::convertImage(const GameFile& f, int cat, const std::string& dst) {
+bool Converter::convertImage(const GameFile& f, int cat, const std::string& dst, double zoom) {
     Image img;
     {
         auto s = openFile(f);
         if (!s || !decodeImage(*s, img)) return false;
     }
-    int dw = std::max(1, sc(img.w)), dh = std::max(1, sc(img.h));
+    int dw = std::max(1, sc(img.w * zoom)), dh = std::max(1, sc(img.h * zoom));
     if (dw != img.w || dh != img.h) img = scaleImage(img, dw, dh);
     std::vector<uint8_t> out;
     bool ok = cat == 0 ? encodeJpeg(img, opt_.jpegQuality, out) : encodePng(img, out);
@@ -862,6 +947,245 @@ std::string Converter::audioPath(const std::string& expr) {
     return "";
 }
 
+// ---------------------------------------------------------------- ATL and placement
+
+static bool isAtlProperty(const std::string& n) {
+    static const char* props[] = {"pos", "xpos", "ypos", "anchor", "xanchor", "yanchor", "align", "xalign", "yalign",
+                                  "xcenter", "ycenter", "xycenter", "zoom", "xzoom", "yzoom", "alpha", "offset",
+                                  "xoffset", "yoffset", "rotate", "around", "alignaround", "angle", "radius", "crop",
+                                  "size", "xysize", "xsize", "ysize", "corner1", "corner2", "subpixel", "delay",
+                                  "events", "rotate_pad", "transform_anchor", "matrixcolor", "blur", "additive",
+                                  "nearest", "fit", "zpos", "matrixtransform", "matrixanchor", "xtile", "ytile",
+                                  "xpan", "ypan", "crop_relative", "mesh", "shader", "blend", "point_to", "orientation",
+                                  "xrotate", "yrotate", "zrotate", "perspective", "gl_depth", "anchorangle",
+                                  "anchorradius", "xanchoraround", "yanchoraround", "xaround", "yaround"};
+    for (const char* p : props)
+        if (n == p) return true;
+    return false;
+}
+
+// Rough ATL text reader for .rpy sources: property / value pairs and child expressions.
+static void atlFromText(const std::string& raw, AtlInfo& out) {
+    auto t = lex(raw);
+    static const char* warpers[] = {"linear", "ease", "easein", "easeout", "pause", "time", "ease_quad", "ease_cubic",
+                                    "ease_quart", "ease_quint", "ease_expo", "ease_circ", "ease_back", "ease_elastic",
+                                    "ease_bounce", "easein_quad", "easeout_quad", "easein_cubic", "easeout_cubic",
+                                    "easein_back", "easeout_back", "easein_elastic", "easeout_elastic",
+                                    "easein_bounce", "easeout_bounce"};
+    for (size_t i = 0; i < t.size(); i++) {
+        const Tok& k = t[i];
+        if (k.t == Tok::STR) {
+            out.items.push_back(std::make_pair(std::string(), "\"" + k.s + "\""));
+            continue;
+        }
+        if (k.t != Tok::NAME) continue;
+        bool warp = false;
+        for (const char* w : warpers)
+            if (k.s == w) warp = true;
+        if (warp) {
+            out.animated = true;
+            if (i + 1 < t.size() && t[i + 1].t == Tok::NUM) i++;
+            continue;
+        }
+        if (k.s == "warp") {
+            out.animated = true;
+            i += 2;
+            continue;
+        }
+        if (k.s == "repeat" || k.s == "parallel" || k.s == "block" || k.s == "choice" || k.s == "on" ||
+            k.s == "contains" || k.s == "function" || k.s == "event" || k.s == "knot" || k.s == "clockwise" ||
+            k.s == "counterclockwise" || k.s == "circles" || k.s == "with" || k.s == "pass") {
+            if (k.s == "repeat" || k.s == "on" || k.s == "function") out.animated = true;
+            if ((k.s == "repeat" || k.s == "circles" || k.s == "choice") && i + 1 < t.size() && t[i + 1].t == Tok::NUM) i++;
+            if ((k.s == "on" || k.s == "event" || k.s == "function" || k.s == "with") && i + 1 < t.size()) i++;
+            continue;
+        }
+        if (isAtlProperty(k.s)) {
+            std::string v;
+            size_t j = i + 1;
+            if (j < t.size() && t[j].s == "(") {
+                int depth = 0;
+                for (; j < t.size(); j++) {
+                    v += t[j].s;
+                    if (t[j].s == "(") depth++;
+                    if (t[j].s == ")" && --depth == 0) break;
+                }
+            } else {
+                if (j < t.size() && t[j].s == "-") v += t[j++].s;
+                if (j < t.size()) v += t[j].s;
+                // absolute(100)
+                if (j + 1 < t.size() && t[j + 1].s == "(") {
+                    int depth = 0;
+                    for (j = j + 1; j < t.size(); j++) {
+                        v += t[j].s;
+                        if (t[j].s == "(") depth++;
+                        if (t[j].s == ")" && --depth == 0) break;
+                    }
+                }
+            }
+            out.items.push_back(std::make_pair(k.s, v));
+            i = j;
+            continue;
+        }
+        out.items.push_back(std::make_pair(std::string(), k.s));  // transform or image name
+    }
+}
+
+// Compiled ATL (renpy.atl.Raw*) from a .rpyc.
+void Converter::atlFromNode(Pickle& pk, int n, AtlInfo& out, int depth) {
+    if (depth > 16 || pk.kind(n) != py::OBJECT) return;
+    std::string k = pk.shortName(n);
+    if (k == "RawBlock") {
+        for (int st : pk.seq(pk.attr(n, "statements"))) atlFromNode(pk, st, out, depth + 1);
+    } else if (k == "RawMultipurpose") {
+        std::string dur = pk.str(pk.attr(n, "duration"));
+        if (!pk.isNone(pk.attr(n, "warper")) || (!dur.empty() && dur != "0")) out.animated = true;
+        for (int e : pk.seq(pk.attr(n, "expressions")))
+            out.items.push_back(std::make_pair(std::string(), trim(pk.str(pk.item(e, 0)))));
+        for (int p : pk.seq(pk.attr(n, "properties")))
+            out.items.push_back(std::make_pair(pk.str(pk.item(p, 0)), trim(pk.str(pk.item(p, 1)))));
+    } else if (k == "RawParallel") {
+        for (int b : pk.seq(pk.attr(n, "blocks"))) atlFromNode(pk, b, out, depth + 1);
+    } else if (k == "RawChoice") {
+        int c = pk.item(pk.attr(n, "choices"), 0);
+        if (c >= 0) atlFromNode(pk, pk.item(c, 1), out, depth + 1);
+    } else if (k == "RawChild") {
+        for (int c : pk.seq(pk.attr(n, "children"))) atlFromNode(pk, c, out, depth + 1);
+    } else if (k == "RawContainsExpr") {
+        out.items.push_back(std::make_pair(std::string(), trim(pk.str(pk.attr(n, "expression")))));
+    } else if (k == "RawOn") {
+        out.animated = true;
+        int h = pk.attr(n, "handlers");
+        int b = pk.dictGet(h, "show");
+        if (b < 0) b = pk.dictGet(h, "start");
+        if (b >= 0) atlFromNode(pk, b, out, depth + 1);
+    } else if (k == "RawRepeat" || k == "RawFunction" || k == "RawTime" || k == "RawEvent") {
+        out.animated = true;
+    }
+}
+
+void Converter::atlFromValue(Pickle& pk, int v, AtlInfo& out) {
+    if (pk.kind(v) == py::STR) atlFromText(pk.str(v), out);
+    else atlFromNode(pk, v, out, 0);
+}
+
+static bool parseNum(const std::string& in, double& v, bool& px) {
+    std::string s = trim(in);
+    if (startsWith(s, "absolute(") && !s.empty() && s.back() == ')') {
+        s = s.substr(9, s.size() - 10);
+        px = true;
+    } else {
+        px = s.find('.') == std::string::npos;
+    }
+    if (s.empty()) return false;
+    char* end = nullptr;
+    v = strtod(s.c_str(), &end);
+    return end && *end == 0;
+}
+
+static bool parsePair(const std::string& in, std::string& a, std::string& b) {
+    std::string s = trim(in);
+    if (s.size() < 2 || s.front() != '(' || s.back() != ')') return false;
+    s = s.substr(1, s.size() - 2);
+    size_t c = s.find(',');
+    if (c == std::string::npos) return false;
+    a = s.substr(0, c);
+    b = s.substr(c + 1);
+    return true;
+}
+
+bool Converter::applyProp(Place& p, const std::string& n, const std::string& value) {
+    double v;
+    bool px;
+    std::string a, b;
+    if (n == "xpos" || n == "ypos" || n == "xanchor" || n == "yanchor" || n == "xalign" || n == "yalign" ||
+        n == "xcenter" || n == "ycenter" || n == "zoom" || n == "xzoom" || n == "yzoom" || n == "xoffset" ||
+        n == "yoffset") {
+        if (!parseNum(value, v, px)) return false;
+        if (n == "xpos") p.xpos = v, p.xposPx = px;
+        else if (n == "ypos") p.ypos = v, p.yposPx = px;
+        else if (n == "xanchor") p.xanchor = v, p.xanchorPx = px;
+        else if (n == "yanchor") p.yanchor = v, p.yanchorPx = px;
+        else if (n == "xalign") p.xpos = p.xanchor = v, p.xposPx = p.xanchorPx = false;
+        else if (n == "yalign") p.ypos = p.yanchor = v, p.yposPx = p.yanchorPx = false;
+        else if (n == "xcenter") p.xpos = v, p.xposPx = px, p.xanchor = 0.5, p.xanchorPx = false;
+        else if (n == "ycenter") p.ypos = v, p.yposPx = px, p.yanchor = 0.5, p.yanchorPx = false;
+        else if (n == "zoom" || n == "xzoom") p.zoom = std::fabs(v) > 0.01 ? std::fabs(v) : 1.0;
+        else if (n == "xoffset") p.xoff = v;
+        else if (n == "yoffset") p.yoff = v;
+        return true;
+    }
+    if (n == "pos" || n == "anchor" || n == "align" || n == "offset" || n == "xycenter") {
+        if (!parsePair(value, a, b)) return false;
+        const char* xs = n == "pos" ? "xpos" : n == "anchor" ? "xanchor" : n == "align" ? "xalign" : n == "offset" ? "xoffset" : "xcenter";
+        std::string ys = xs;
+        ys[0] = 'y';
+        return applyProp(p, xs, a) && applyProp(p, ys, b);
+    }
+    if (n == "alpha" || n == "yzoom" || n == "subpixel" || n == "nearest" || n == "events") return true;
+    return false;
+}
+
+static bool builtinPlace(const std::string& n, Place& p) {
+    double xp, xa, yp = 1.0, ya = 1.0;
+    if (n == "left") xp = xa = 0;
+    else if (n == "right") xp = xa = 1;
+    else if (n == "center" || n == "default" || n == "reset") xp = xa = 0.5;
+    else if (n == "truecenter") xp = xa = yp = ya = 0.5;
+    else if (n == "topleft") xp = xa = yp = ya = 0;
+    else if (n == "topright") xp = xa = 1, yp = ya = 0;
+    else if (n == "top") xp = xa = 0.5, yp = ya = 0;
+    else if (n == "offscreenleft") xp = 0, xa = 1;
+    else if (n == "offscreenright") xp = 1, xa = 0;
+    else return false;
+    double zoom = p.zoom;
+    p = Place();
+    p.zoom = zoom;
+    p.xpos = xp;
+    p.xanchor = xa;
+    p.ypos = yp;
+    p.yanchor = ya;
+    return true;
+}
+
+void Converter::applyAtl(Place& p, const AtlInfo& a, int depth) {
+    for (auto& it : a.items) {
+        if (it.first.empty()) {
+            const std::string& e = it.second;
+            if (!e.empty() && e[0] != '"' && e[0] != '\'') applyAt(p, e, depth + 1);
+        } else if (!applyProp(p, it.first, it.second)) {
+            unsupported("transform property (ignored)", it.first + " " + it.second);
+        }
+    }
+    if (a.animated) unsupported("ATL animation (end position used)", "");
+}
+
+void Converter::applyAt(Place& p, const std::string& exprIn, int depth) {
+    std::string e = trim(exprIn);
+    if (depth > 8 || e.empty()) return;
+    std::string name = e;
+    size_t paren = e.find('(');
+    if (paren != std::string::npos) name = trim(e.substr(0, paren));
+    if (builtinPlace(name, p)) return;
+    auto it = transforms_.find(name);
+    if (it != transforms_.end()) {
+        if (paren != std::string::npos) unsupported("transform arguments (ignored)", e);
+        applyAtl(p, it->second, depth);
+        return;
+    }
+    if ((name == "Transform" || name == "Position") && paren != std::string::npos) {
+        auto t = lex(e.substr(paren + 1));
+        for (size_t i = 0; i + 2 < t.size(); i++)
+            if (t[i].t == Tok::NAME && t[i + 1].s == "=") {
+                std::string v;
+                for (size_t j = i + 2; j < t.size() && t[j].s != "," && t[j].s != ")"; j++) v += t[j].s;
+                applyProp(p, t[i].s, v);
+            }
+        return;
+    }
+    unsupported("position transform (ignored)", e);
+}
+
 // ---------------------------------------------------------------- visuals
 
 bool Converter::resolveImage(const std::vector<std::string>& name, const std::string& tag, const ImageDef*& out) {
@@ -908,12 +1232,12 @@ std::string Converter::bgPath(const ImageDef& d) {
     return assetOut(0, d.file);
 }
 
-std::string Converter::fgPath(const ImageDef& d) {
+std::string Converter::fgPath(const ImageDef& d, double zoom) {
     if (!d.color.empty()) {
         unsupported("solid colour sprite", d.color);
         return "";
     }
-    return assetOut(1, d.file);
+    return assetOut(1, d.file, zoom);
 }
 
 int Converter::slotFor(const std::string& tag) {
@@ -998,7 +1322,8 @@ void Converter::showScene(Pickle& pk, int node, bool scene) {
     } else if (n >= 2) {
         atList = pk.item(imspec, 1);
     }
-    if (!pk.isNone(pk.attr(node, "atl")) && pk.attr(node, "atl") >= 0) unsupported("ATL animation (ignored)", "");
+    int atl = pk.attr(node, "atl");
+    bool hasAtl = atl >= 0 && !pk.isNone(atl);
     const ImageDef* def = nullptr;
     ImageDef exprDef;
     if (!expression.empty()) {
@@ -1035,32 +1360,31 @@ void Converter::showScene(Pickle& pk, int node, bool scene) {
         dirtyFull_ = true;
         return;
     }
-    std::string file = fgPath(*def);
+    // placement: kept from the last show of this tag unless an at list or ATL is given
+    Place pl = spritePlace_.count(tag) ? spritePlace_[tag] : Place();
+    if (pk.len(atList) > 0 || hasAtl) {
+        pl = Place();
+        for (int a : pk.seq(atList)) applyAt(pl, pk.str(a), 0);
+        if (hasAtl) {
+            AtlInfo info;
+            atlFromValue(pk, atl, info);
+            applyAtl(pl, info, 0);
+        }
+    }
+    spritePlace_[tag] = pl;
+    double zoom = def->zoom * pl.zoom;
+    std::string file = fgPath(*def, zoom);
     if (file.empty()) return;
-
-    // position from the at list
-    std::string pos;
-    for (int a : pk.seq(atList)) pos = trim(pk.str(a));
-    if (pos.empty()) pos = spritePos_.count(tag) ? spritePos_[tag] : "center";
-    spritePos_[tag] = pos;
-    double xa = 0.5, ya = 1.0;
-    bool off = false;
-    if (pos == "left") xa = 0;
-    else if (pos == "right") xa = 1;
-    else if (pos == "center") xa = 0.5;
-    else if (pos == "truecenter") ya = 0.5;
-    else if (pos == "topleft") xa = 0, ya = 0;
-    else if (pos == "topright") xa = 1, ya = 0;
-    else if (pos == "top") ya = 0;
-    else if (pos == "offscreenleft" || pos == "offscreenright") off = true;
-    else unsupported("position transform (centered instead)", pos);
     int iw = 0, ih = 0;
     if (!def->file.empty() && !imageSize(def->file, iw, ih)) unsupported("image size unknown", def->file);
+    double w = iw * zoom, h = ih * zoom;
+    double x = (pl.xposPx ? pl.xpos : pl.xpos * w_) - (pl.xanchorPx ? pl.xanchor : pl.xanchor * w) + pl.xoff;
+    double y = (pl.yposPx ? pl.ypos : pl.ypos * h_) - (pl.yanchorPx ? pl.yanchor : pl.yanchor * h) + pl.yoff;
     Sprite sp;
     sp.tag = tag;
     sp.file = file;
-    sp.x = sc(off ? (pos == "offscreenleft" ? -iw : w_) : (w_ - iw) * xa);
-    sp.y = sc((h_ - ih) * ya);
+    sp.x = sc(x);
+    sp.y = sc(y);
     int k = slotFor(tag);
     line(strf("setvar __i%d = \"%s\"", k, file.c_str()));
     line(strf("setvar __x%d = %d", k, sp.x));
@@ -1327,7 +1651,7 @@ void Converter::say(Pickle& pk, int node) {
                 if (s.tag == name[0]) visible = true;
             if (resolveImage(name, name[0], d) && (visible || !known_)) {
                 attrs_[name[0]] = std::vector<std::string>(d->name.begin() + 1, d->name.end());
-                std::string file = fgPath(*d);
+                std::string file = fgPath(*d, d->zoom * (spritePlace_.count(name[0]) ? spritePlace_[name[0]].zoom : 1.0));
                 int k = slotFor(name[0]);
                 line(strf("setvar __i%d = \"%s\"", k, file.c_str()));
                 for (auto& s : sprites_)

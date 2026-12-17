@@ -7,6 +7,14 @@ default persistent.seen = False
 image bg room = "room.png"
 image eileen happy = "eileen happy.png"
 image eileen sad = "eileen sad.png"
+image eileen small = Transform("eileen happy.png", zoom=0.5)
+
+transform slightleft:
+    xalign 0.25 yalign 1.0
+
+transform slide:
+    xalign 0.0
+    linear 1.0 xalign 1.0
 
 label start:
     scene bg room with fade
@@ -36,6 +44,12 @@ label start:
     else:
         "Too low."
     $ persistent.seen = True
+    show eileen happy at slightleft
+    show eileen sad at slide
+    show eileen small at right
+    show eileen happy:
+        xpos 100 ypos 0.5 xanchor 0 yanchor 0.0
+    "Moved."
     hide eileen
     "The end."
     return

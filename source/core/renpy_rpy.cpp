@@ -724,7 +724,17 @@ private:
                 out.push_back(userStatement(l));
                 return out;
             }
-            out.push_back(node(cls, l.line));
+            int n = node(cls, l.line);
+            if (w == "transform") {
+                std::string name;
+                sc.name(name);
+                pk_.setAttr(n, "varname", pk_.mkStr(name));
+                pk_.setAttr(n, "atl", pk_.mkStr(raw(cf, ct)));
+                int init = node("Init", l.line);
+                pk_.setAttr(init, "block", pk_.mkSeq(py::LIST, {n}));
+                n = init;
+            }
+            out.push_back(n);
         } else if (w == "play" || w == "queue" || w == "stop" || w == "voice" || w == "pause" || w == "window" ||
                    w == "nvl") {
             out.push_back(userStatement(l));

@@ -5,4 +5,5 @@ First monologue paragraph.
 Second monologue paragraph.
 Eileen: Pick one.
 Score is 10.
+Moved.
 The end.
