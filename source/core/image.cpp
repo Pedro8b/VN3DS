@@ -111,6 +111,180 @@ bool decodeImage(Stream& s, Image& out) {
     return true;
 }
 
+// ---------------------------------------------------------------- big PNGs, row by row
+
+namespace {
+
+uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+
+int paeth(int a, int b, int c) {
+    int p = a + b - c, pa = abs(p - a), pb = abs(p - b), pc = abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+}
+
+// Non-interlaced PNG, any colour type, 8 or 16 bits (16 is reduced to 8; 1/2/4-bit
+// palette/grey too). Each output pixel averages a factor x factor block.
+bool decodePngScaled(Stream& s, int factor, Image& out) {
+    uint8_t sig[8];
+    if (!s.seek(0, SEEK_SET) || s.read(sig, 8) != 8 || memcmp(sig, "\x89PNG\r\n\x1a\n", 8) != 0) return false;
+    uint32_t w = 0, h = 0;
+    int depth = 0, ctype = 0, interlace = 0;
+    uint8_t pal[256][4];
+    for (int i = 0; i < 256; i++) pal[i][0] = pal[i][1] = pal[i][2] = 0, pal[i][3] = 255;
+    int trnsGrey = -1, trnsR = -1, trnsG = -1, trnsB = -1;
+    z_stream zs;
+    memset(&zs, 0, sizeof zs);
+    if (inflateInit(&zs) != Z_OK) return false;
+    std::vector<uint8_t> chunk, cur, prev;
+    size_t rowBytes = 0, filled = 0;
+    int bpp = 1, channels = 1;
+    uint32_t y = 0, ow = 0, oh = 0;
+    std::vector<uint32_t> acc;  // ow * 4 sums (premultiplied colour + alpha)
+    std::vector<uint16_t> cnt;
+    bool ok = false, ended = false;
+    auto emitRow = [&](uint32_t oy) {
+        for (uint32_t x = 0; x < ow; x++) {
+            uint32_t* a = &acc[x * 4];
+            uint8_t* d = &out.rgba[((size_t)oy * ow + x) * 4];
+            uint32_t n = cnt[x] ? cnt[x] : 1;
+            d[3] = (uint8_t)(a[3] / n);
+            if (a[3]) for (int c = 0; c < 3; c++) d[c] = (uint8_t)std::min<uint32_t>(255, a[c] / a[3]);
+            else d[0] = d[1] = d[2] = 0;
+            if (d[3] != 255) out.hasAlpha = true;
+        }
+        std::fill(acc.begin(), acc.end(), 0);
+        std::fill(cnt.begin(), cnt.end(), 0);
+    };
+    auto pixel = [&](const uint8_t* row, uint32_t x, uint8_t* px) {
+        int bytes = depth == 16 ? 2 : 1;
+        auto sample = [&](int c) -> int { return row[(x * channels + c) * bytes]; };
+        if (depth < 8) {
+            int per = 8 / depth, v = (row[x / per] >> ((per - 1 - x % per) * depth)) & ((1 << depth) - 1);
+            if (ctype == 3) memcpy(px, pal[v], 4);
+            else {
+                int g = v * 255 / ((1 << depth) - 1);
+                px[0] = px[1] = px[2] = (uint8_t)g;
+                px[3] = v == trnsGrey ? 0 : 255;
+            }
+            return;
+        }
+        switch (ctype) {
+            case 0: px[0] = px[1] = px[2] = (uint8_t)sample(0); px[3] = sample(0) == trnsGrey ? 0 : 255; break;
+            case 2:
+                px[0] = (uint8_t)sample(0), px[1] = (uint8_t)sample(1), px[2] = (uint8_t)sample(2);
+                px[3] = (sample(0) == trnsR && sample(1) == trnsG && sample(2) == trnsB) ? 0 : 255;
+                break;
+            case 3: memcpy(px, pal[row[x]], 4); break;
+            case 4: px[0] = px[1] = px[2] = (uint8_t)sample(0); px[3] = (uint8_t)sample(1); break;
+            default: px[0] = (uint8_t)sample(0), px[1] = (uint8_t)sample(1), px[2] = (uint8_t)sample(2), px[3] = (uint8_t)sample(3);
+        }
+    };
+    auto finishRow = [&]() {
+        // unfilter cur[1..] using prev
+        uint8_t f = cur[0];
+        uint8_t* r = &cur[1];
+        const uint8_t* p = &prev[1];
+        size_t n = rowBytes - 1;
+        for (size_t i = 0; i < n; i++) {
+            int a = i >= (size_t)bpp ? r[i - bpp] : 0, b = p[i], c = i >= (size_t)bpp ? p[i - bpp] : 0;
+            switch (f) {
+                case 1: r[i] = (uint8_t)(r[i] + a); break;
+                case 2: r[i] = (uint8_t)(r[i] + b); break;
+                case 3: r[i] = (uint8_t)(r[i] + ((a + b) >> 1)); break;
+                case 4: r[i] = (uint8_t)(r[i] + paeth(a, b, c)); break;
+            }
+        }
+        uint32_t oy = y / factor;
+        if (oy < oh) {
+            uint8_t px[4];
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t ox = x / factor;
+                if (ox >= ow) break;
+                pixel(r, x, px);
+                uint32_t* a = &acc[ox * 4];
+                a[0] += px[0] * px[3], a[1] += px[1] * px[3], a[2] += px[2] * px[3], a[3] += px[3];
+                cnt[ox]++;
+            }
+            if (y % factor == (uint32_t)factor - 1) emitRow(oy);
+        }
+        std::swap(cur, prev);
+        filled = 0;
+        y++;
+    };
+    for (;;) {
+        uint8_t hdr[8];
+        if (s.read(hdr, 8) != 8) break;
+        uint32_t len = be32(hdr);
+        if (len > (1u << 30)) break;
+        chunk.resize(len + 4);
+        if (s.read(chunk.data(), len + 4) != len + 4) break;
+        if (!memcmp(hdr + 4, "IHDR", 4) && len >= 13) {
+            w = be32(&chunk[0]), h = be32(&chunk[4]);
+            depth = chunk[8], ctype = chunk[9], interlace = chunk[12];
+            if (interlace || !w || !h || factor < 1) break;
+            channels = ctype == 2 ? 3 : ctype == 4 ? 2 : ctype == 6 ? 4 : 1;
+            int bits = depth * channels;
+            bpp = std::max(1, bits / 8);
+            rowBytes = 1 + ((size_t)w * bits + 7) / 8;
+            cur.assign(rowBytes, 0), prev.assign(rowBytes, 0);
+            ow = std::max<uint32_t>(1, w / factor), oh = std::max<uint32_t>(1, h / factor);
+            out.w = (int)ow, out.h = (int)oh, out.hasAlpha = false;
+            out.rgba.assign((size_t)ow * oh * 4, 0);
+            acc.assign(ow * 4, 0), cnt.assign(ow, 0);
+        } else if (!memcmp(hdr + 4, "PLTE", 4)) {
+            for (uint32_t i = 0; i < len / 3 && i < 256; i++) pal[i][0] = chunk[i * 3], pal[i][1] = chunk[i * 3 + 1], pal[i][2] = chunk[i * 3 + 2];
+        } else if (!memcmp(hdr + 4, "tRNS", 4)) {
+            if (ctype == 3) for (uint32_t i = 0; i < len && i < 256; i++) pal[i][3] = chunk[i];
+            else if (ctype == 0 && len >= 2) trnsGrey = depth == 16 ? chunk[0] : chunk[1];
+            else if (ctype == 2 && len >= 6) {
+                int o = depth == 16 ? 0 : 1;
+                trnsR = chunk[o], trnsG = chunk[2 + o], trnsB = chunk[4 + o];
+            }
+        } else if (!memcmp(hdr + 4, "IDAT", 4) && rowBytes) {
+            zs.next_in = chunk.data();
+            zs.avail_in = len;
+            while (zs.avail_in > 0 && y < h) {
+                zs.next_out = &cur[filled];
+                zs.avail_out = (uInt)(rowBytes - filled);
+                int r = inflate(&zs, Z_NO_FLUSH);
+                filled = rowBytes - zs.avail_out;
+                if (filled == rowBytes) finishRow();
+                if (r == Z_STREAM_END) { ended = true; break; }
+                if (r != Z_OK && r != Z_BUF_ERROR) { y = 0xFFFFFFFF; break; }
+                if (r == Z_BUF_ERROR && zs.avail_in == 0) break;
+            }
+            if (y == 0xFFFFFFFF) break;
+        } else if (!memcmp(hdr + 4, "IEND", 4)) {
+            break;
+        }
+        if (y >= h && h) {
+            ok = true;
+            break;
+        }
+    }
+    (void)ended;
+    inflateEnd(&zs);
+    if (ok && h % factor && h / factor < oh) emitRow(h / factor);
+    return ok;
+}
+
+}  // namespace
+
+bool decodeImageMax(Stream& s, int maxW, int maxH, Image& out) {
+    uint8_t b[33] = {0};
+    if (s.seek(0, SEEK_SET) && s.read(b, sizeof b) == sizeof b && memcmp(b, "\x89PNG", 4) == 0 && b[28] == 0 &&
+        maxW > 0 && maxH > 0) {
+        int w = (int)be32(b + 16), h = (int)be32(b + 20);
+        int factor = std::min(w / maxW, h / maxH);
+        if (factor >= 2 && (int64_t)w * h > 2000000) {
+            if (decodePngScaled(s, factor, out)) return true;
+            logf(LOG_WARN, "big PNG %dx%d: row decoder failed, trying the normal one", w, h);
+        }
+    }
+    s.seek(0, SEEK_SET);
+    return decodeImage(s, out);
+}
+
 bool imageInfo(Stream& s, int& w, int& h) {
     if (isWebp(s)) {
         uint8_t head[64];

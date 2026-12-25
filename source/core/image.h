@@ -15,6 +15,10 @@ struct Image {
 };
 
 bool decodeImage(Stream& s, Image& out);
+// Like decodeImage, but a picture much larger than maxW x maxH may come back smaller (by a
+// whole factor, still at least maxW x maxH): big non-interlaced PNGs are decoded row by row
+// and averaged on the fly, so a 4K background needs a few MB instead of ~100 MB.
+bool decodeImageMax(Stream& s, int maxW, int maxH, Image& out);
 // Reads only the header. Returns false if the format is unknown.
 bool imageInfo(Stream& s, int& w, int& h);
 // Area-average downscale / bilinear upscale, alpha-weighted (no dark halos).

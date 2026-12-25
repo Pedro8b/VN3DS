@@ -43,6 +43,8 @@ bool VideoDecoder::open(std::unique_ptr<Stream> s) {
     w_ = plm_video_get_width(p_->vid);
     h_ = plm_video_get_height(p_->vid);
     fps_ = plm_video_get_framerate(p_->vid);
+    // our streams have no B-frames: return each picture as soon as it is decoded
+    plm_video_set_no_delay(p_->vid, 1);
     return w_ > 0 && h_ > 0;
 }
 
@@ -50,7 +52,25 @@ bool VideoDecoder::next() {
     if (!p_->vid) return false;
     p_->frame = plm_video_decode(p_->vid);
     if (!p_->frame) return false;
+    if (p_->vid->picture_type != PLM_VIDEO_PICTURE_TYPE_INTRA) allIntra_ = false;
+    decoded_++;
     time_ = p_->frame->time;
+    return true;
+}
+
+double VideoDecoder::nextTime() const { return p_->vid ? p_->vid->time : 0; }
+
+bool VideoDecoder::skip() {
+    plm_video_t* v = p_->vid;
+    if (!v || !canSkip()) return false;  // known to be all I-frames
+    if (v->start_code != PLM_START_PICTURE) {
+        v->start_code = plm_buffer_find_start_code(v->buffer, PLM_START_PICTURE);
+        if (v->start_code == -1) return false;
+    }
+    // jump to the start of the following picture
+    v->start_code = plm_buffer_find_start_code(v->buffer, PLM_START_PICTURE);
+    v->frames_decoded++;
+    v->time = (double)v->frames_decoded / v->framerate;
     return true;
 }
 

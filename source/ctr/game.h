@@ -172,7 +172,7 @@ private:
     u64 videoStart_ = 0, vidEndAt_ = 0;
     double vidLastTime_ = -1;
     struct VidStats {
-        int frames = 0, shown = 0, dropped = 0;
+        int frames = 0, shown = 0, dropped = 0, skipped = 0;
         double decodeMs = 0, decodeMax = 0, convertMs = 0;
     } vidStats_;
     enum { VSLOTS = 4 };
@@ -181,8 +181,16 @@ private:
     int vidState_[VSLOTS] = {0};
     double vidTime_[VSLOTS] = {0};
     LightLock vidLock_;
-    Thread vidThread_ = nullptr;
-    volatile bool vidRun_ = false, vidDecoderDone_ = false;
+    struct VidWorker {
+        Game* game;
+        vn::VideoDecoder* dec;
+        int index;
+    } vidWorker_[2];
+    std::unique_ptr<vn::VideoDecoder> vid2_;  // second decoder (I-frame streams), other core
+    Thread vidThread_[2] = {nullptr, nullptr};
+    volatile bool vidRun_ = false, vidRun2_ = false, vidDecoderDone_ = false;
+    volatile int vidIntra_ = 0;  // 0 unknown, 1 all I-frames, -1 not
+    int vidClaim_ = 0, vidWorkersLeft_ = 0;
     bool vidThreadCore1_ = false;
     double vidStep_ = 1.0 / 24;
     static void videoThreadMain(void* arg);

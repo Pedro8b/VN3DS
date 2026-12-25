@@ -27,6 +27,18 @@ public:
     // Decodes the next frame. False at the end of the stream.
     bool next();
     double frameTime() const { return time_; }
+    // Time of the frame that next() would return.
+    double nextTime() const;
+    // Skips the next frame without decoding it, so a slow console keeps pace with the sound.
+    // Only possible while every picture so far was an I-frame (the VN3DS converters write
+    // I-frames only); false otherwise or at the end.
+    bool skip();
+    bool canSkip() const { return allIntra_ && decoded_ >= 2; }
+    int decodedCount() const { return decoded_; }
+    // Index of the frame next() would return.
+    int nextIndex() const { return (int)(nextTime() * fps_ + 0.5); }
+    // Another decoder of the same file found it is all I-frames.
+    void assumeIntra() { decoded_ = 2; }
     // Writes the current frame as RGBA (stride in bytes).
     void toRgba(uint8_t* dst, int stride) const;
     // Writes the current frame as RGB565 into a 3DS tiled (Morton order) texture of width
@@ -41,6 +53,8 @@ private:
     Impl* p_;
     int w_ = 0, h_ = 0;
     double fps_ = 0, time_ = 0;
+    bool allIntra_ = true;
+    int decoded_ = 0;
 };
 
 struct Still {

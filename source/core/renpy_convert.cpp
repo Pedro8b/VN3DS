@@ -975,11 +975,21 @@ bool Converter::copyAssets(const std::string& outDir) {
 // Decodes, scales by scale_ and re-encodes one picture (JPEG for backgrounds, PNG for sprites).
 bool Converter::convertImage(const GameFile& f, int cat, const std::string& dst, double zoom) {
     Image img;
+    int dw = 0, dh = 0;
     {
+        int ow = 0, oh = 0;
+        imageSize(toLower(f.path), ow, oh);
         auto s = openFile(f);
-        if (!s || !decodeImage(*s, img)) return false;
+        if (!s) return false;
+        if (ow > 0 && oh > 0) {
+            // big pictures are decoded at a reduced size straight away (memory on the 3DS)
+            dw = std::max(1, sc(ow * zoom)), dh = std::max(1, sc(oh * zoom));
+            if (!decodeImageMax(*s, dw, dh, img)) return false;
+        } else {
+            if (!decodeImage(*s, img)) return false;
+            dw = std::max(1, sc(img.w * zoom)), dh = std::max(1, sc(img.h * zoom));
+        }
     }
-    int dw = std::max(1, sc(img.w * zoom)), dh = std::max(1, sc(img.h * zoom));
     if (dw != img.w || dh != img.h) img = scaleImage(img, dw, dh);
     std::vector<uint8_t> out;
     bool ok = cat == 0 ? encodeJpeg(img, opt_.jpegQuality, out) : encodePng(img, out);

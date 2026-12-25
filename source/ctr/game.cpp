@@ -401,6 +401,8 @@ bool Game::playVideo(const std::string& name) {
         }
     }
     if (auto s = novel_.openRoot(base + ".m1v")) {
+        vid2_.reset(new vn::VideoDecoder());
+        if (!vid2_->open(novel_.openRoot(base + ".m1v"))) vid2_.reset();
         vid_.reset(new vn::VideoDecoder());
         if (!vid_->open(std::move(s)) || vid_->width() > 1024 || vid_->height() > 1024) {
             vid_.reset();
@@ -451,9 +453,18 @@ bool Game::playVideo(const std::string& name) {
 // Old 3DS app core alone is too slow for 24 fps plus drawing; the sound then stutters
 // too). It fills free texture slots; the main thread shows the newest one that is due.
 void Game::videoThreadMain(void* arg) {
-    Game& g = *(Game*)arg;
-    double step = g.vidStep_, lastShown = 0;
-    while (g.vidRun_) {
+    VidWorker& w = *(VidWorker*)arg;
+    Game& g = *w.game;
+    vn::VideoDecoder& dec = *w.dec;
+    double step = g.vidStep_, fps = 1.0 / step, lastShown = 0;
+    if (w.index == 1) {
+        // the second decoder joins once the first has seen that the stream is all I-frames
+        // (then any frame can be decoded on its own)
+        while (g.vidRun_ && g.vidIntra_ == 0) svcSleepThread(5 * 1000 * 1000);
+        if (g.vidIntra_ != 1) g.vidRun2_ = false;
+        else dec.assumeIntra();
+    }
+    while (g.vidRun_ && (w.index == 0 || g.vidRun2_)) {
         int slot = -1;
         LightLock_Lock(&g.vidLock_);
         for (int i = 0; i < VSLOTS; i++)
@@ -462,44 +473,63 @@ void Game::videoThreadMain(void* arg) {
                 g.vidState_[i] = VS_BUSY;
                 break;
             }
+        // claim the next frame nobody decodes yet, or the one due now when behind
+        int want = -1;
+        if (slot >= 0 && dec.canSkip()) {
+            int due = (int)((osGetTime() - g.videoStart_) / 1000.0 * fps);
+            want = std::max(g.vidClaim_, due);
+            g.vidClaim_ = want + 1;
+        }
         LightLock_Unlock(&g.vidLock_);
         if (slot < 0) {
             svcSleepThread(2 * 1000 * 1000);
             continue;
         }
+        int skipped = 0;
+        if (want >= 0)
+            while (dec.nextIndex() < want && dec.skip()) skipped++;
         u64 t0 = svcGetSystemTick();
-        bool ok = g.vid_->next();
+        bool ok = dec.next();
         double ms = (svcGetSystemTick() - t0) / (double)CPU_TICKS_PER_MSEC;
         if (!ok) {
             LightLock_Lock(&g.vidLock_);
             g.vidState_[slot] = VS_FREE;
             LightLock_Unlock(&g.vidLock_);
-            g.vidDecoderDone_ = true;
             break;
         }
-        g.vidStats_.frames++;
-        g.vidStats_.decodeMs += ms;
-        g.vidStats_.decodeMax = std::max(g.vidStats_.decodeMax, ms);
-        double ft = g.vid_->frameTime();
+        if (w.index == 0 && g.vidIntra_ == 0 && dec.canSkip()) g.vidIntra_ = 1;
+        if (w.index == 0 && g.vidIntra_ == 0 && dec.decodedCount() >= 2) g.vidIntra_ = -1;
+        double ft = dec.frameTime();
         double now = (osGetTime() - g.videoStart_) / 1000.0;
         // too late to be shown: skip the colour conversion, unless nothing was shown for a
         // while (a slow decoder must still show some frames)
-        if (ft + 2 * step < now && now - lastShown < 0.25) {
-            g.vidStats_.dropped++;
-            LightLock_Lock(&g.vidLock_);
-            g.vidState_[slot] = VS_FREE;
-            LightLock_Unlock(&g.vidLock_);
-            continue;
+        bool drop = ft + 2 * step < now && now - lastShown < 0.25;
+        double cms = 0;
+        if (!drop) {
+            t0 = svcGetSystemTick();
+            dec.toRgb565Tiled((u16*)g.vidTex_[slot].data, g.vidTex_[slot].width);
+            cms = (svcGetSystemTick() - t0) / (double)CPU_TICKS_PER_MSEC;
+            lastShown = now;
         }
-        t0 = svcGetSystemTick();
-        g.vid_->toRgb565Tiled((u16*)g.vidTex_[slot].data, g.vidTex_[slot].width);
-        g.vidStats_.convertMs += (svcGetSystemTick() - t0) / (double)CPU_TICKS_PER_MSEC;
-        lastShown = now;
         LightLock_Lock(&g.vidLock_);
-        g.vidTime_[slot] = ft;
-        g.vidState_[slot] = VS_READY;
+        if (want < 0) g.vidClaim_ = std::max(g.vidClaim_, dec.nextIndex());
+        g.vidStats_.frames++;
+        g.vidStats_.skipped += skipped;
+        g.vidStats_.decodeMs += ms;
+        g.vidStats_.decodeMax = std::max(g.vidStats_.decodeMax, ms);
+        g.vidStats_.convertMs += cms;
+        if (drop) {
+            g.vidStats_.dropped++;
+            g.vidState_[slot] = VS_FREE;
+        } else {
+            g.vidTime_[slot] = ft;
+            g.vidState_[slot] = VS_READY;
+        }
         LightLock_Unlock(&g.vidLock_);
     }
+    LightLock_Lock(&g.vidLock_);
+    if (--g.vidWorkersLeft_ <= 0) g.vidDecoderDone_ = true;
+    LightLock_Unlock(&g.vidLock_);
 }
 
 void Game::startVideoThread() {
@@ -507,15 +537,28 @@ void Game::startVideoThread() {
     for (int i = 0; i < VSLOTS; i++) vidState_[i] = VS_FREE;
     vidStep_ = vid_->fps() > 0 ? 1.0 / vid_->fps() : 1.0 / 24;
     vidDecoderDone_ = false;
-    vidRun_ = true;
+    vidClaim_ = 0;
+    vidIntra_ = 0;
+    vidRun_ = vidRun2_ = true;
     Result lr = APT_SetAppCpuTimeLimit(80);
     if (R_FAILED(lr)) vn::logf(vn::LOG_WARN, "video: core 1 time limit not raised (%08lx)", (unsigned long)lr);
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    vidThread_ = threadCreate(videoThreadMain, this, 64 * 1024, prio + 1, 1, false);
-    vidThreadCore1_ = vidThread_ != nullptr;
-    if (!vidThread_) vidThread_ = threadCreate(videoThreadMain, this, 64 * 1024, prio + 1, -2, false);
-    if (!vidThread_) {
+    // decoder 0 on the system core, decoder 1 (a second reader of the same file) on the
+    // app core under the main thread, which mostly waits for the screen
+    vidWorker_[0] = {this, vid_.get(), 0};
+    vidWorker_[1] = {this, vid2_.get(), 1};
+    vidWorkersLeft_ = 0;
+    vidThread_[0] = threadCreate(videoThreadMain, &vidWorker_[0], 64 * 1024, prio + 1, 1, false);
+    vidThreadCore1_ = vidThread_[0] != nullptr;
+    if (!vidThread_[0]) vidThread_[0] = threadCreate(videoThreadMain, &vidWorker_[0], 64 * 1024, prio + 1, -2, false);
+    if (vidThread_[0]) vidWorkersLeft_++;
+    vidThread_[1] = nullptr;
+    if (vidThread_[0] && vid2_) {
+        vidThread_[1] = threadCreate(videoThreadMain, &vidWorker_[1], 64 * 1024, prio + 1, 0, false);
+        if (vidThread_[1]) vidWorkersLeft_++;
+    }
+    if (!vidThread_[0]) {
         vn::logf(vn::LOG_ERROR, "video: cannot start the decoder thread");
         vidRun_ = false;
         vidDecoderDone_ = true;
@@ -523,13 +566,16 @@ void Game::startVideoThread() {
 }
 
 void Game::stopVideoThread() {
-    if (vidThread_) {
-        vidRun_ = false;
-        threadJoin(vidThread_, U64_MAX);
-        threadFree(vidThread_);
-        vidThread_ = nullptr;
-        APT_SetAppCpuTimeLimit(30);
-    }
+    vidRun_ = false;
+    bool any = false;
+    for (auto& t : vidThread_)
+        if (t) {
+            threadJoin(t, U64_MAX);
+            threadFree(t);
+            t = nullptr;
+            any = true;
+        }
+    if (any) APT_SetAppCpuTimeLimit(30);
 }
 
 void Game::stopVideo() {
@@ -537,6 +583,7 @@ void Game::stopVideo() {
     audio::stop(VIDEO_SLOT);
     stopVideoThread();
     vid_.reset();
+    vid2_.reset();
     if (vidTexOk_) {
         for (auto& t : vidTex_) gfx::deferFree(t);
         vidTexOk_ = false;
@@ -547,13 +594,14 @@ void Game::stopVideo() {
     videoOn_ = false;
     if (was && vidStats_.frames > 0)
         vn::logf(vn::LOG_INFO,
-                 "video: %d frames decoded, %d dropped, %d shown in %.1f s, decode avg %.1f ms max %.1f ms, "
+                 "video: %d frames decoded, %d skipped, %d dropped, %d shown in %.1f s, decode avg %.1f ms max %.1f ms, "
                  "convert avg %.1f ms, audio underruns %d, audio thread on %s, decoder on %s",
-                 vidStats_.frames, vidStats_.dropped, vidStats_.shown, (osGetTime() - videoStart_) / 1000.0,
+                 vidStats_.frames, vidStats_.skipped, vidStats_.dropped, vidStats_.shown, (osGetTime() - videoStart_) / 1000.0,
                  vidStats_.decodeMs / vidStats_.frames, vidStats_.decodeMax,
                  vidStats_.frames > vidStats_.dropped ? vidStats_.convertMs / (vidStats_.frames - vidStats_.dropped) : 0.0,
                  audio::underruns(VIDEO_SLOT), audio::onSysCore() ? "core 1" : "app core",
                  vidThreadCore1_ ? "core 1" : "app core");
+    if (was && vidStats_.frames > 0) vn::logf(vn::LOG_INFO, "video: second decoder %s", vidIntra_ == 1 ? "used" : "not used");
     vidStats_ = VidStats();
     if (musicPausedForVideo_) {
         musicPausedForVideo_ = false;

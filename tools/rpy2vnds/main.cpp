@@ -95,7 +95,8 @@ static bool haveFfmpeg() { return run("ffmpeg -version 2>&1").find("ffmpeg versi
 static const char* kFit = "scale=w=400:h=240:force_original_aspect_ratio=decrease:flags=area,"
                           "scale=trunc(iw/2)*2:trunc(ih/2)*2";
 
-// MPEG-1 video (24 fps, light enough for the Old 3DS) + the audio track. Next to a video the
+// MPEG-1 video (24 fps, I-frames only so a slow console can skip frames and keep up with
+// the sound) + the audio track. Next to a video the
 // sound is plain 16-bit WAV (decoding Opus while the video decodes makes it stutter on an
 // Old 3DS); a sound-only clip keeps Opus / Vorbis, re-encoded to Vorbis otherwise.
 static bool extractAudio(const std::string& src, const std::string& base, bool pcm) {
@@ -115,7 +116,7 @@ static bool hasVideo(const std::string& src) {
 static bool transcodeFull(const std::string& src, const std::string& base) {
     if (!hasVideo(src)) return extractAudio(src, base, false);  // sound only: VN3DS shows black
     std::string cmd = "ffmpeg -y -v error -i " + q(src) + " -an -vf \"" + kFit +
-                      "\" -r 24 -c:v mpeg1video -q:v 4 -f mpeg1video " + q(base + ".m1v") + " 2>&1";
+                      "\" -r 24 -c:v mpeg1video -g 1 -q:v 7 -f mpeg1video " + q(base + ".m1v") + " 2>&1";
     std::string err = run(cmd);
     if (!fileExists(base + ".m1v")) {
         fprintf(stderr, "ffmpeg failed for %s: %s\n", src.c_str(), err.c_str());
