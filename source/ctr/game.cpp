@@ -152,15 +152,21 @@ gfx::TexPtr Game::loadTexture(vn::ResCat cat, const std::string& path, bool isBg
                 tw = (int)std::floor(img.w * spriteKX_ + 0.5f);
                 th = (int)std::floor(img.h * spriteKY_ + 0.5f);
             }
-            tw = std::max(1, std::min(1024, tw));
-            th = std::max(1, std::min(1024, th));
-            vn::Image scaled = vn::scaleImage(img, tw, th);
+            tw = std::max(1, tw);
+            th = std::max(1, th);
+            // textures are at most 1024x1024: store a taller / wider picture smaller (same
+            // aspect) and draw it stretched to its real size
+            float fit = std::min(1.0f, 1024.0f / std::max(tw, th));
+            int pw = std::max(1, (int)(tw * fit)), ph = std::max(1, (int)(th * fit));
+            vn::Image scaled = vn::scaleImage(img, pw, ph);
             img.rgba.clear();
             img.rgba.shrink_to_fit();
             tex = std::make_shared<gfx::Texture>();
             if (!tex->create(scaled)) {
-                vn::logf(vn::LOG_ERROR, "texture alloc failed for %s (%dx%d)", path.c_str(), tw, th);
+                vn::logf(vn::LOG_ERROR, "texture alloc failed for %s (%dx%d)", path.c_str(), pw, ph);
                 tex.reset();
+            } else {
+                tex->setDisplaySize(tw, th);
             }
         } else {
             vn::logf(vn::LOG_WARN, "cannot decode image %s (%s)", path.c_str(), resolved.c_str());

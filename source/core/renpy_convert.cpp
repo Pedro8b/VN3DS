@@ -1111,6 +1111,8 @@ static bool isAtlProperty(const std::string& n) {
     return false;
 }
 
+static const double kAtlMaxSeconds = 60.0;
+
 // Rough ATL text reader for .rpy sources: property / value pairs and child expressions.
 static void atlFromText(const std::string& raw, AtlInfo& out) {
     auto t = lex(raw);
@@ -1119,6 +1121,7 @@ static void atlFromText(const std::string& raw, AtlInfo& out) {
                                     "ease_bounce", "easein_quad", "easeout_quad", "easein_cubic", "easeout_cubic",
                                     "easein_back", "easeout_back", "easein_elastic", "easeout_elastic",
                                     "easein_bounce", "easeout_bounce"};
+    bool skipping = false;  // inside an endless-looking interpolation: keep the start state
     for (size_t i = 0; i < t.size(); i++) {
         const Tok& k = t[i];
         if (k.t == Tok::STR) {
@@ -1131,7 +1134,11 @@ static void atlFromText(const std::string& raw, AtlInfo& out) {
             if (k.s == w) warp = true;
         if (warp) {
             out.animated = true;
-            if (i + 1 < t.size() && t[i + 1].t == Tok::NUM) i++;
+            skipping = false;
+            if (i + 1 < t.size() && t[i + 1].t == Tok::NUM) {
+                i++;
+                skipping = atof(t[i].s.c_str()) > kAtlMaxSeconds;
+            }
             continue;
         }
         if (k.s == "warp") {
@@ -1170,7 +1177,7 @@ static void atlFromText(const std::string& raw, AtlInfo& out) {
                     }
                 }
             }
-            out.items.push_back(std::make_pair(k.s, v));
+            if (!skipping) out.items.push_back(std::make_pair(k.s, v));
             i = j;
             continue;
         }
@@ -1187,10 +1194,14 @@ void Converter::atlFromNode(Pickle& pk, int n, AtlInfo& out, int depth) {
     } else if (k == "RawMultipurpose") {
         std::string dur = pk.str(pk.attr(n, "duration"));
         if (!pk.isNone(pk.attr(n, "warper")) || (!dur.empty() && dur != "0")) out.animated = true;
+        // An interpolation lasting minutes or more (e.g. a never-ending slow scroll) is shown
+        // in its start state, not its end state.
+        bool endless = !pk.isNone(pk.attr(n, "warper")) && atof(dur.c_str()) > kAtlMaxSeconds;
         for (int e : pk.seq(pk.attr(n, "expressions")))
             out.items.push_back(std::make_pair(std::string(), trim(pk.str(pk.item(e, 0)))));
-        for (int p : pk.seq(pk.attr(n, "properties")))
-            out.items.push_back(std::make_pair(pk.str(pk.item(p, 0)), trim(pk.str(pk.item(p, 1)))));
+        if (!endless)
+            for (int p : pk.seq(pk.attr(n, "properties")))
+                out.items.push_back(std::make_pair(pk.str(pk.item(p, 0)), trim(pk.str(pk.item(p, 1)))));
     } else if (k == "RawParallel") {
         for (int b : pk.seq(pk.attr(n, "blocks"))) atlFromNode(pk, b, out, depth + 1);
     } else if (k == "RawChoice") {
