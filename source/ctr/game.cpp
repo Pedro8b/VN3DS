@@ -387,7 +387,7 @@ bool Game::playVideo(const std::string& name) {
     if (skipping_) return false;
     std::string base = "video/" + name;
     videoAudio_ = false;
-    for (const char* e : {".opus", ".ogg", ".wav", ".mp3", ".flac"}) {
+    for (const char* e : {".wav", ".opus", ".ogg", ".mp3", ".flac"}) {
         if (auto s = novel_.openRoot(base + e)) {
             audio::play(VIDEO_SLOT, std::move(s), base + e, 1);
             videoAudio_ = true;
@@ -427,6 +427,9 @@ bool Game::playVideo(const std::string& name) {
         stills_ = vn::parseStills(std::string(b.begin(), b.end()));
     }
     if (!vid_ && stills_.empty() && !videoAudio_) return false;
+    // like Ren'Py's movie_cutscene: the music is silent while the movie plays, then resumes
+    musicPausedForVideo_ = !wantMusic_.empty() && audio::isPlaying(audio::MUSIC);
+    if (musicPausedForVideo_) audio::stop(audio::MUSIC);
     finishReveal();
     vidEnded_ = false;
     vidEndAt_ = 0;
@@ -451,6 +454,10 @@ void Game::stopVideo() {
     stillTex_.reset();
     bool was = videoOn_;
     videoOn_ = false;
+    if (musicPausedForVideo_) {
+        musicPausedForVideo_ = false;
+        musicDirty_ = true;  // restarts wantMusic_ (not playing any more)
+    }
     if (was && eng_ && eng_->state() == vn::Engine::WAIT_FX) eng_->resume();
 }
 

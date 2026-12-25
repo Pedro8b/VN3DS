@@ -3,7 +3,7 @@
 //   full:   outBase.m1v (MPEG-1 I-frames, fitted to maxW x maxH, 24 fps) + audio
 //   stills: key frames only (fast: the other frames are not decoded) as outBase_NNN.jpg
 //           listed in outBase.stills, + audio
-// Audio: Opus is copied into outBase.opus (Ogg), Vorbis is decoded to outBase.wav.
+// Audio is decoded to outBase.wav (16-bit PCM, cheap to play next to the video).
 #pragma once
 #include <memory>
 #include <string>

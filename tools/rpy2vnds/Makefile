@@ -6,9 +6,9 @@ WEBP := $(wildcard $(SRC)/../third_party/libwebp/src/*/*.c)
 VPXD := $(SRC)/../third_party/libvpx
 VPX := $(shell find $(VPXD) -name '*.c')
 OBJ := $(patsubst $(SRC)/%.cpp,obj/%.o,$(CORE)) $(patsubst $(SRC)/../third_party/libwebp/src/%.c,obj/webp/%.o,$(WEBP)) $(patsubst $(VPXD)/%.c,obj/vpx/%.o,$(VPX)) obj/main.o
-CXXFLAGS := -O2 -g -std=gnu++17 -Wall -Wno-unused-function -fno-exceptions -fno-rtti
+CXXFLAGS := -O2 -g -std=gnu++17 -I/usr/include/opus -Wall -Wno-unused-function -fno-exceptions -fno-rtti
 rpy2vnds: $(OBJ)
-	g++ -o $@ $^ -lvorbisidec -logg -lz -lpthread
+	g++ -o $@ $^ -lopus -lvorbisidec -logg -lz -lpthread
 obj/%.o: $(SRC)/%.cpp $(wildcard $(SRC)/*.h)
 	@mkdir -p obj; g++ $(CXXFLAGS) -c $< -o $@
 obj/webp/%.o: $(SRC)/../third_party/libwebp/src/%.c

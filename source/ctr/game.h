@@ -168,6 +168,7 @@ private:
     int stillIdx_ = -1;
     gfx::TexPtr stillTex_;
     bool videoOn_ = false, videoAudio_ = false, vidEnded_ = false, vidTexOk_ = false;
+    bool musicPausedForVideo_ = false;
     u64 videoStart_ = 0, vidEndAt_ = 0;
     double vidLastTime_ = -1;
     C3D_Tex vidTex_[2];

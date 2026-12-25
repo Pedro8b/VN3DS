@@ -95,14 +95,17 @@ static bool haveFfmpeg() { return run("ffmpeg -version 2>&1").find("ffmpeg versi
 static const char* kFit = "scale=w=400:h=240:force_original_aspect_ratio=decrease:flags=area,"
                           "scale=trunc(iw/2)*2:trunc(ih/2)*2";
 
-// MPEG-1 video (24 fps, light enough for the Old 3DS) + the audio track, copied when it is
-// Opus or Vorbis (VN3DS plays both), re-encoded to Vorbis otherwise.
-static bool extractAudio(const std::string& src, const std::string& base) {
+// MPEG-1 video (24 fps, light enough for the Old 3DS) + the audio track. Next to a video the
+// sound is plain 16-bit WAV (decoding Opus while the video decodes makes it stutter on an
+// Old 3DS); a sound-only clip keeps Opus / Vorbis, re-encoded to Vorbis otherwise.
+static bool extractAudio(const std::string& src, const std::string& base, bool pcm) {
     std::string acodec = trim(run("ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 " + q(src)));
-    if (acodec == "opus") run("ffmpeg -y -v error -i " + q(src) + " -vn -c:a copy " + q(base + ".opus") + " 2>&1");
+    if (acodec.empty()) return false;
+    if (pcm) run("ffmpeg -y -v error -i " + q(src) + " -vn -ac 2 -c:a pcm_s16le " + q(base + ".wav") + " 2>&1");
+    else if (acodec == "opus") run("ffmpeg -y -v error -i " + q(src) + " -vn -c:a copy " + q(base + ".opus") + " 2>&1");
     else if (acodec == "vorbis") run("ffmpeg -y -v error -i " + q(src) + " -vn -c:a copy " + q(base + ".ogg") + " 2>&1");
-    else if (!acodec.empty()) run("ffmpeg -y -v error -i " + q(src) + " -vn -c:a libvorbis -q:a 3 " + q(base + ".ogg") + " 2>&1");
-    return fileExists(base + ".opus") || fileExists(base + ".ogg");
+    else run("ffmpeg -y -v error -i " + q(src) + " -vn -c:a libvorbis -q:a 3 " + q(base + ".ogg") + " 2>&1");
+    return fileExists(base + ".wav") || fileExists(base + ".opus") || fileExists(base + ".ogg");
 }
 
 static bool hasVideo(const std::string& src) {
@@ -110,7 +113,7 @@ static bool hasVideo(const std::string& src) {
 }
 
 static bool transcodeFull(const std::string& src, const std::string& base) {
-    if (!hasVideo(src)) return extractAudio(src, base);  // sound only: VN3DS shows black
+    if (!hasVideo(src)) return extractAudio(src, base, false);  // sound only: VN3DS shows black
     std::string cmd = "ffmpeg -y -v error -i " + q(src) + " -an -vf \"" + kFit +
                       "\" -r 24 -c:v mpeg1video -q:v 4 -f mpeg1video " + q(base + ".m1v") + " 2>&1";
     std::string err = run(cmd);
@@ -118,13 +121,13 @@ static bool transcodeFull(const std::string& src, const std::string& base) {
         fprintf(stderr, "ffmpeg failed for %s: %s\n", src.c_str(), err.c_str());
         return false;
     }
-    extractAudio(src, base);
+    extractAudio(src, base, true);
     return true;
 }
 
 // Key frames only, as JPEG pictures with their start times, plus the audio.
 static bool transcodeStills(const std::string& src, const std::string& base) {
-    if (!hasVideo(src)) return extractAudio(src, base);
+    if (!hasVideo(src)) return extractAudio(src, base, false);
     std::string times = run("ffprobe -v error -select_streams v:0 -show_entries packet=pts_time,flags -of csv=p=0 " + q(src));
     std::vector<int> ms;
     for (auto& l : split(times, '\n'))
@@ -144,7 +147,7 @@ static bool transcodeStills(const std::string& src, const std::string& base) {
     if (!f) return false;
     fwrite(list.data(), 1, list.size(), f);
     fclose(f);
-    extractAudio(src, base);
+    extractAudio(src, base, true);
     return true;
 }
 

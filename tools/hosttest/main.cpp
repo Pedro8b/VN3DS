@@ -109,7 +109,7 @@ struct TestHost : ScriptHost {
     bool playVideo(const std::string& name) override {
         videos++;
         std::string audio;
-        for (const char* e : {".opus", ".ogg", ".wav", ".mp3"})
+        for (const char* e : {".wav", ".opus", ".ogg", ".mp3"})
             if (audio.empty() && novel.openRoot("video/" + name + e)) audio = name + e;
         int frames = 0, w = 0, h = 0;
         double fps = 0;

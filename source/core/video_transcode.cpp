@@ -1,5 +1,6 @@
 #include "video_transcode.h"
 
+#include <opus.h>
 #include <tremor/ivorbiscodec.h>
 
 #include <algorithm>
@@ -16,59 +17,6 @@
 #include "webm.h"
 
 namespace vn {
-
-// ---------------------------------------------------------------- Ogg Opus writer
-
-static uint32_t g_crc[256];
-
-static void crcInit() {
-    if (g_crc[1]) return;
-    for (uint32_t i = 0; i < 256; i++) {
-        uint32_t r = i << 24;
-        for (int k = 0; k < 8; k++) r = (r & 0x80000000u) ? (r << 1) ^ 0x04C11DB7u : r << 1;
-        g_crc[i] = r;
-    }
-}
-
-struct OggWriter {
-    FILE* f = nullptr;
-    uint32_t serial = 0x56334453, seq = 0;
-    void page(const uint8_t* data, size_t len, uint64_t granule, int flags) {
-        // one packet per page (lacing values: 255s then the rest); packets < 64 KB
-        std::vector<uint8_t> h(27);
-        memcpy(h.data(), "OggS", 4);
-        h[4] = 0;
-        h[5] = (uint8_t)flags;
-        for (int i = 0; i < 8; i++) h[6 + i] = (uint8_t)(granule >> (8 * i));
-        for (int i = 0; i < 4; i++) h[14 + i] = (uint8_t)(serial >> (8 * i));
-        for (int i = 0; i < 4; i++) h[18 + i] = (uint8_t)(seq >> (8 * i));
-        seq++;
-        size_t n = len;
-        std::vector<uint8_t> lace;
-        while (n >= 255) lace.push_back(255), n -= 255;
-        lace.push_back((uint8_t)n);
-        h[26] = (uint8_t)lace.size();
-        h.insert(h.end(), lace.begin(), lace.end());
-        uint32_t crc = 0;
-        for (uint8_t b : h) crc = (crc << 8) ^ g_crc[((crc >> 24) & 0xFF) ^ b];
-        for (size_t i = 0; i < len; i++) crc = (crc << 8) ^ g_crc[((crc >> 24) & 0xFF) ^ data[i]];
-        for (int i = 0; i < 4; i++) h[22 + i] = (uint8_t)(crc >> (8 * i));
-        fwrite(h.data(), 1, h.size(), f);
-        fwrite(data, 1, len, f);
-    }
-};
-
-// Samples (48 kHz) in an Opus packet, from its TOC byte (RFC 6716 3.1).
-static int opusSamples(const uint8_t* d, size_t n) {
-    if (n < 1) return 0;
-    int c = d[0] >> 3;
-    int per;  // samples per frame at 48 kHz
-    if (c < 12) per = (int[]){480, 960, 1920, 2880}[c & 3];
-    else if (c < 16) per = (c & 1) ? 960 : 480;
-    else per = (int[]){120, 240, 480, 960}[c & 3];
-    int code = d[0] & 3, frames = code == 0 ? 1 : code < 3 ? 2 : (n > 1 ? (d[1] & 0x3F) : 0);
-    return per * frames;
-}
 
 // ---------------------------------------------------------------- WAV writer (Vorbis)
 
@@ -172,21 +120,28 @@ bool transcodeWebm(std::unique_ptr<Stream> in, const std::string& outBase, Video
     double dur = r.durationSec();
 
     // audio output
-    crcInit();
-    OggWriter ogg;
+    // Audio is stored as plain 16-bit WAV: decoding Opus or Vorbis next to the video is too
+    // much for an Old 3DS (the sound stutters), and the clips are short.
     WavWriter wav;
-    uint64_t granule = 0;
+    OpusDecoder* opus = nullptr;
+    int opusSkip = 0;
+    std::vector<int16_t> opusPcm;
     vorbis_info vi;
     vorbis_comment vc;
     vorbis_dsp_state vd;
     vorbis_block vb;
     bool vorbisOk = false;
     if (at && at->codec == "A_OPUS" && at->codecPrivate.size() >= 19) {
-        ogg.f = fopen((outBase + ".opus").c_str(), "wb");
-        if (ogg.f) {
-            ogg.page(at->codecPrivate.data(), at->codecPrivate.size(), 0, 2);
-            static const uint8_t tags[] = {'O', 'p', 'u', 's', 'T', 'a', 'g', 's', 5, 0, 0, 0, 'V', 'N', '3', 'D', 'S', 0, 0, 0, 0};
-            ogg.page(tags, sizeof tags, 0, 0);
+        const std::vector<uint8_t>& h = at->codecPrivate;
+        int ch = h[9] >= 2 ? 2 : 1;
+        int err2 = 0;
+        if (h[9] <= 2 || h[18] == 0) opus = opus_decoder_create(48000, ch, &err2);  // mono / stereo mapping only
+        if (opus) {
+            opusSkip = h[10] | (h[11] << 8);
+            opusPcm.resize(5760 * ch);
+            wav.f = fopen((outBase + ".wav").c_str(), "wb");
+            if (wav.f) wav.begin(48000, ch);
+            else opus_decoder_destroy(opus), opus = nullptr;
         }
     } else if (at && at->codec == "A_VORBIS" && at->codecPrivate.size() > 3) {
         // CodecPrivate: Xiph-laced identification, comment and setup headers
@@ -261,9 +216,14 @@ bool transcodeWebm(std::unique_ptr<Stream> in, const std::string& outBase, Video
             }
         }
         if (at && f.track == at->number) {
-            if (ogg.f) {
-                granule += (uint64_t)opusSamples(f.data.data(), f.data.size());
-                ogg.page(f.data.data(), f.data.size(), granule, 0);
+            if (opus) {
+                int n = opus_decode(opus, f.data.data(), (opus_int32)f.data.size(), opusPcm.data(), 5760, 0);
+                if (n > 0) {
+                    int skip = std::min(n, opusSkip);
+                    opusSkip -= skip;
+                    fwrite(opusPcm.data() + skip * wav.ch, 2, (size_t)(n - skip) * wav.ch, wav.f);
+                    wav.bytes += (uint32_t)((n - skip) * wav.ch * 2);
+                }
             } else if (vorbisOk) {
                 ogg_packet op;
                 memset(&op, 0, sizeof op);
@@ -330,7 +290,11 @@ bool transcodeWebm(std::unique_ptr<Stream> in, const std::string& outBase, Video
         fclose(m1v);
     }
     if (codecOk) vpx_codec_destroy(&codec);
-    if (ogg.f) fclose(ogg.f);
+    if (opus) {
+        opus_decoder_destroy(opus);
+        wav.end();
+        fclose(wav.f);
+    }
     if (vorbisOk) {
         wav.end();
         fclose(wav.f);
