@@ -1,5 +1,6 @@
 # Source-only Ren'Py test game for rpy2vnds (no .rpyc).
 define e = Character("Eileen", image="eileen")
+define bee = Character("Bee", callback=partial(voice, "bee"))
 define audio.theme = "theme.ogg"
 default score = 0
 default persistent.seen = False
@@ -81,6 +82,12 @@ label start:
 
 init python:
     import random
+    from functools import partial
+    def voice(who, event, **kwargs):
+        if who == "bee":
+            snd = "theme.ogg"
+        if event == "show":
+            renpy.sound.play(snd, loop=True)
     def PickKey():
         keys = ["A"]
         return keys[random.randint(0, len(keys)-1)]
@@ -102,6 +109,7 @@ label qte_part:
         "Missed."
     label qte_hit:
         "Hit [pick]."
+        bee "Bzz."
     # a quick time event screen written inside a label
     screen qte:
         add "[pick].png"

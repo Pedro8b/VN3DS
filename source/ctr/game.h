@@ -27,6 +27,7 @@ public:
     bool flushGraphics(bool instant) override;
     void playSound(const std::string& path, int repeats) override;
     void playMusic(const std::string& path) override;
+    void setTextBeep(const std::vector<std::string>& paths) override;
     void appendText(const std::string& text) override;
     void clearText(bool full) override;
     void showChoice(const std::vector<std::string>& options) override;
@@ -159,6 +160,8 @@ private:
     float revealChars_ = 0;
     size_t revealTotal_ = 0;
     bool revealActive_ = false;
+    std::vector<std::string> textBeeps_;  // "beep" command: looped while text is typed
+    int beepPara_ = -1;                   // paragraph whose beep is playing, -1 = none
     int fontSizeUsed_ = 0;
 
     // choice

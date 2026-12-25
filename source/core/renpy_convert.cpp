@@ -303,7 +303,15 @@ private:
     void line(const std::string& s) {
         out_ += s;
         out_ += '\n';
+        if (s.compare(0, 6, "label ") == 0) lastBeep_ = "?";  // paths meet: beep state unknown
     }
+    // ---- voice beeps (Character(callback=...))
+    std::string lastBeep_ = "?";
+    int anyBeeps_ = -1;
+    std::map<std::string, std::vector<PyLine>> funcBodies_;       // def name -> body lines
+    std::map<std::string, std::vector<std::string>> strLists_;    // name = ["a", "b"]
+    std::vector<std::string> beepsFor(const std::string& who);
+    void beepLine(const std::string& who);
     void unsupported(const std::string& kind, const std::string& detail);
     std::string assetOut(int cat, const std::string& lowerPath, double zoom = 1.0);
     std::string colorImage(const std::string& color);
@@ -329,6 +337,9 @@ private:
     struct Character {
         std::string name;   // display name ("" = narrator)
         std::string image;  // image tag for say attributes
+        std::string cbFunc, cbArg;  // callback=f / callback=partial(f, "arg")
+        bool beepsResolved = false;
+        std::vector<std::string> beeps;
     };
     std::map<std::string, Character> chars_;
     std::map<std::string, std::string> audioNames_;  // audio.x -> game path
@@ -580,6 +591,15 @@ void Converter::defineVar(const std::string& store, const std::string& name, con
         return;
     }
     if (store != "store" && store != "store.persistent") return;
+    if (store == "store" && t.size() >= 3 && t[0].s == "[") {
+        std::vector<std::string> v;
+        bool ok = true;
+        for (size_t j = 1; j < t.size() && t[j].s != "]"; j++) {
+            if (t[j].t == Tok::STR) v.push_back(t[j].s);
+            else if (t[j].s != ",") ok = false;
+        }
+        if (ok && !v.empty()) strLists_[name] = v;
+    }
     if (!t.empty() && t[0].t == Tok::NAME && (t[0].s == "Transform" || t[0].s == "Position") && store == "store") {
         AtlInfo a;  // define pos = Transform(xalign=.2, yalign=1.0)
         for (size_t i = 0; i + 2 < t.size(); i++)
@@ -620,6 +640,14 @@ void Converter::defineVar(const std::string& store, const std::string& name, con
             }
             if (kw && (t[i].s == "name" || t[i].s == "who") && i + 2 < t.size() && t[i + 2].t == Tok::STR) c.name = t[i + 2].s;
             if (kw && t[i].s == "image" && i + 2 < t.size() && t[i + 2].t == Tok::STR) c.image = t[i + 2].s;
+            if (kw && t[i].s == "callback" && i + 2 < t.size() && t[i + 2].t == Tok::NAME) {
+                if ((t[i + 2].s == "partial" || t[i + 2].s == "functools.partial") && i + 4 < t.size() && t[i + 3].s == "(") {
+                    c.cbFunc = t[i + 4].s;
+                    if (i + 6 < t.size() && t[i + 5].s == "," && t[i + 6].t == Tok::STR) c.cbArg = t[i + 6].s;
+                } else {
+                    c.cbFunc = t[i + 2].s;
+                }
+            }
         }
         if (dynamic && !c.name.empty()) c.name = "[" + c.name + "]";
         chars_[name] = c;
@@ -657,14 +685,17 @@ void Converter::definePython(const std::string& code, bool init) {
         int ind = (int)l.find_first_not_of(" \t");
         if (base < 0 || ind < base) base = ind;
     }
-    std::string fn;
+    std::string fn, bodyFn;
     std::map<std::string, std::vector<std::string>> lists;
     for (auto& l : lines) {
         std::string s = trim(l);
         if (s.empty() || s[0] == '#') continue;
         int ind = (int)l.find_first_not_of(" \t");
         auto t = lex(s);
+        if (ind > base && !bodyFn.empty()) funcBodies_[bodyFn].push_back(PyLine{ind, s});
         if (ind == base) {
+            bodyFn.clear();
+            if (t.size() >= 3 && t[0].s == "def" && t[1].t == Tok::NAME) bodyFn = t[1].s, funcBodies_[bodyFn].clear();
             fn.clear();
             lists.clear();
             if (t.size() >= 4 && t[0].s == "def" && t[1].t == Tok::NAME && t[2].s == "(" && t[3].s == ")") fn = t[1].s;
@@ -1887,6 +1918,7 @@ void Converter::showScene(Pickle& pk, int node, bool scene) {
             flushVisuals(0);
             std::string l = convertText(lit);
             if (!l.empty() && (l[0] == '~' || l[0] == '!' || l[0] == '@')) l = " " + l;
+            beepLine("");
             line("text " + l);
             st_.says++;
             return;
@@ -2329,6 +2361,66 @@ void Converter::callLabel(const std::string& label) {
     forgetView();
 }
 
+// Sounds of a character's voice callback: the audio files (or lists of them) named in the
+// callback's body, in the branch for its partial() argument when there is one.
+std::vector<std::string> Converter::beepsFor(const std::string& who) {
+    auto c = chars_.find(who);
+    if (c == chars_.end() || c->second.cbFunc.empty()) return {};
+    Character& ch = c->second;
+    if (ch.beepsResolved) return ch.beeps;
+    ch.beepsResolved = true;
+    auto fb = funcBodies_.find(ch.cbFunc);
+    if (fb == funcBodies_.end()) return {};
+    const std::vector<PyLine>& B = fb->second;
+    size_t from = 0, to = B.size();
+    if (!ch.cbArg.empty()) {
+        from = to;
+        for (size_t i = 0; i < B.size() && from == B.size(); i++) {
+            auto t = lex(B[i].text);
+            if (t.empty() || (t[0].s != "if" && t[0].s != "elif")) continue;
+            bool eq = false, arg = false;
+            for (auto& k : t) {
+                if (k.s == "==") eq = true;
+                if (k.t == Tok::STR && k.s == ch.cbArg) arg = true;
+            }
+            if (eq && arg) {
+                from = i + 1;
+                to = from;
+                while (to < B.size() && B[to].indent > B[i].indent) to++;
+            }
+        }
+    }
+    std::vector<std::string> files;
+    for (size_t i = from; i < to && files.empty(); i++)
+        for (auto& k : lex(B[i].text)) {
+            if (k.t == Tok::STR && isAudioExt(fileExt(k.s))) files.push_back(k.s);
+            if (k.t == Tok::NAME && strLists_.count(k.s))
+                for (auto& f : strLists_[k.s])
+                    if (isAudioExt(fileExt(f))) files.push_back(f);
+        }
+    for (auto& f : files) {
+        std::string p = audioPath("\"" + f + "\"");
+        if (!p.empty() && std::find(ch.beeps.begin(), ch.beeps.end(), p) == ch.beeps.end()) ch.beeps.push_back(p);
+    }
+    return ch.beeps;
+}
+
+// "beep" line before a line of dialogue when the speaker's voice changes.
+void Converter::beepLine(const std::string& who) {
+    if (anyBeeps_ < 0) {
+        anyBeeps_ = 0;
+        for (auto& kv : chars_)
+            if (!beepsFor(kv.first).empty()) anyBeeps_ = 1;
+    }
+    if (!anyBeeps_) return;
+    std::string want;
+    for (auto& p : beepsFor(who)) want += (want.empty() ? "" : " ") + p;
+    if (want.empty()) want = "~";
+    if (want == lastBeep_) return;
+    line("beep " + want);
+    lastBeep_ = want;
+}
+
 void Converter::say(Pickle& pk, int node) {
     std::string who = pk.str(pk.attr(node, "who"));
     std::string what = pk.str(pk.attr(node, "what"));
@@ -2371,6 +2463,7 @@ void Converter::say(Pickle& pk, int node) {
     if (who == "extend") unsupported("extend (shown as a new line)", what);
     std::string l = speaker.empty() ? text : speaker + ": " + text;
     if (!l.empty() && (l[0] == '~' || l[0] == '!' || l[0] == '@')) l = " " + l;
+    beepLine(who);
     line("text " + l);
     st_.says++;
 }
@@ -2613,7 +2706,8 @@ bool Converter::pythonLine(const std::string& l) {
             flushVisuals(0);
             auto ch = chars_.find(who);
             std::string speaker = ch != chars_.end() ? convertText(ch->second.name) : "";
-            std::string text = convertText(t[c + 1].s);
+ std::string text = convertText(t[c + 1].s);
+            beepLine(who);
             line("text " + (speaker.empty() ? text : speaker + ": " + text));
             st_.says++;
             return true;

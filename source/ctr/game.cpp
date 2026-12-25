@@ -368,6 +368,8 @@ void Game::playSound(const std::string& path, int repeats) {
     audio::play(audio::SOUND, std::move(s), path, repeats < 0 ? -1 : std::max(1, repeats));
 }
 
+void Game::setTextBeep(const std::vector<std::string>& paths) { textBeeps_ = paths; }
+
 void Game::playMusic(const std::string& path) {
     wantMusic_ = (path == "~") ? "" : path;
     musicDirty_ = true;
@@ -824,6 +826,18 @@ void Game::updateGame(const ui::Input& in) {
     if (revealActive_ && fadeLeft_ == 0) {
         revealChars_ += REVEAL_SPEED[g_config.textSpeed];
         if (revealChars_ >= revealTotal_) revealActive_ = false;
+    }
+    // voice beeps play while the line is being typed (slot 7: a Higurashi effect channel)
+    const int BEEP_SLOT = audio::NUM_SLOTS - 1;
+    bool wantBeep = revealActive_ && fadeLeft_ == 0 && !textBeeps_.empty();
+    if (beepPara_ >= 0 && (!wantBeep || beepPara_ != paraSerial_)) {
+        audio::stop(BEEP_SLOT);
+        beepPara_ = -1;
+    }
+    if (wantBeep && beepPara_ < 0) {
+        const std::string& p = textBeeps_[rand() % textBeeps_.size()];
+        if (auto s = novel_.openRes(vn::RES_SOUND, p)) audio::play(BEEP_SLOT, std::move(s), p, -1);
+        beepPara_ = paraSerial_;
     }
 }
 

@@ -44,7 +44,7 @@ struct TestHost : ScriptHost {
     Novel& novel;
     bool decode;
     std::set<std::string> seenImg, seenSnd, missing, failed;
-    int texts = 0, choices = 0, bgs = 0, sprites = 0, sounds = 0, musics = 0;
+    int beeps = 0, texts = 0, choices = 0, bgs = 0, sprites = 0, sounds = 0, musics = 0;
     std::string lastErr;
     TestHost(Novel& n, bool d) : novel(n), decode(d) {}
 
@@ -98,6 +98,12 @@ struct TestHost : ScriptHost {
     bool flushGraphics(bool instant) override { bool d = dirty; dirty = false; return d && !instant; }
     void playSound(const std::string& p, int) override { sounds++; checkSound(p); }
     void playMusic(const std::string& p) override { musics++; checkSound(p); }
+    void setTextBeep(const std::vector<std::string>& ps) override {
+        std::string all;
+        for (auto& p : ps) checkSound(p), all += (all.empty() ? "" : " ") + p;
+        if (getenv("HT_TEXT")) printf("BEEP[%s]\n", all.c_str());
+        beeps += !ps.empty();
+    }
     void appendText(const std::string& t) override {
         texts++;
         if (getenv("HT_TEXT")) printf("TEXT[%s]\n", t.c_str());
@@ -236,9 +242,9 @@ int main(int argc, char** argv) {
         writeSave("/tmp/hosttest_save.sav", s);
         SaveState r;
         bool rl = readSave("/tmp/hosttest_save.sav", r);
-        printf("steps=%ld state=%d file=%s line=%d texts=%d choices=%d bg=%d fg=%d snd=%d mus=%d scripts=%zu\n", i,
+        printf("steps=%ld state=%d file=%s line=%d texts=%d choices=%d bg=%d fg=%d snd=%d mus=%d beeps=%d scripts=%zu\n", i,
                (int)eng.state(), eng.currentFile().c_str(), eng.currentLine(), host.texts, host.choices, host.bgs,
-               host.sprites, host.sounds, host.musics, filesVisited.size());
+               host.sprites, host.sounds, host.musics, host.beeps, filesVisited.size());
         printf("fx waits=%ld inline=%d last='%s'\n", fx, host.inl, host.lastInline.substr(0, 80).c_str());
         if (!mid.file.empty()) {
             // load test: replay to the saved position and check we stop there

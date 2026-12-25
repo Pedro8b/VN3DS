@@ -24,4 +24,5 @@ for f in room.png "eileen happy.png" "eileen sad.png"; do cp "$tmp/src/room.png"
 "$here/../rpy2vnds" "$tmp/rpy" "$tmp/rpyout" 2>/dev/null
 HT_TEXT=1 "$here/../../hosttest/hosttest" run "$tmp/rpyout" 1000 1 2>/dev/null | sed -n 's/^TEXT\[\(.*\)\]$/\1/p' > "$tmp/got2.txt"
 diff -u "$here/expected_rpy.txt" "$tmp/got2.txt" || { echo "rpy2vnds test (rpy): FAILED"; cat "$tmp/rpyout/renpy_import.txt"; exit 1; }
+grep -q "^beep theme.ogg$" "$tmp/rpyout/script/script.scr" || { echo "rpy2vnds test (voice beep): FAILED"; exit 1; }
 echo "rpy2vnds test (rpy): OK"
