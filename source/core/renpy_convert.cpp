@@ -854,11 +854,11 @@ std::string Converter::assetOut(int cat, const std::string& lowerPath, double zo
     auto it = assets_.find(key);
     if (it != assets_.end()) return it->second;
     std::string rel = sanitizeName(lowerPath);
-    for (const char* pre : {"images/", "audio/"})
+    for (const char* pre : {"images/", "audio/", "video/", "movies/"})
         if (startsWith(rel, pre)) rel = rel.substr(strlen(pre));
     if (cat < 2 && (resize() || pct != 100) && isImageExt(fileExt(rel)) && fileExt(rel) != "avif")
         rel = stripExt(rel) + (pct != 100 ? "_z" + std::to_string(pct) : "") + (cat == 0 ? ".jpg" : ".png");
-    std::string dir = cat == 0 ? "background/" : cat == 1 ? "foreground/" : "sound/";
+    std::string dir = cat == 0 ? "background/" : cat == 1 ? "foreground/" : cat == 2 ? "sound/" : "video/";
     std::string cand = rel;
     for (int n = 2; usedOut_.count(dir + cand); n++) cand = stripExt(rel) + "_" + std::to_string(n) + "." + fileExt(rel);
     usedOut_.insert(dir + cand);
@@ -902,7 +902,8 @@ bool Converter::copyAssets(const std::string& outDir) {
     std::vector<uint8_t> buf(64 * 1024);
     for (auto& kv : assets_) {
         if (!tick("copying files", done++, total)) return false;
-        const std::string dir = kv.first.first == 0 ? "background" : kv.first.first == 1 ? "foreground" : "sound";
+        const std::string dir = kv.first.first == 0 ? "background" : kv.first.first == 1 ? "foreground"
+                              : kv.first.first == 2 ? "sound" : "video";
         std::string dst = joinPath(joinPath(outDir, dir), kv.second);
         std::string src = kv.first.second;
         double zoom = 1.0;
@@ -937,6 +938,7 @@ bool Converter::copyAssets(const std::string& outDir) {
         while ((n = s->read(buf.data(), buf.size())) > 0) fwrite(buf.data(), 1, n, o);
         fclose(o);
         if (kv.first.first == 2) st_.sounds++;
+        else if (kv.first.first == 3) st_.videos.push_back("video/" + kv.second);
         else st_.images++;
     }
     for (auto& kv : colors_) {
@@ -2664,7 +2666,19 @@ bool Converter::pythonLine(const std::string& l) {
     if (ignorablePython(f)) return true;
     if (t.size() >= 2 && t[1].s == "=" && ignorablePython(f)) return true;
     if (f == "renpy.movie_cutscene") {
-        unsupported("video (skipped)", l);
+        std::string file;
+        const GameFile* gf = nullptr;
+        if (t.size() >= 3 && t[2].t == Tok::STR) {
+            file = t[2].s;
+            gf = findFile(file);
+            if (!gf) gf = findFile("video/" + file), file = "video/" + file;
+        }
+        if (!opt_.videos || !gf) {
+            unsupported(gf ? "video (skipped)" : "video file missing", l);
+            return true;
+        }
+        flushVisuals(0);
+        line("video " + stripExt(assetOut(3, toLower(normPath(file)))));
         return true;
     }
     if (t.size() >= 3 && f == "renpy.pause" && t[1].s == "(") {

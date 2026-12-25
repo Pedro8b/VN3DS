@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "../core/script.h"
+#include "../core/video.h"
 #include "../core/vfs.h"
 #include "ui.h"
 
@@ -28,6 +29,7 @@ public:
     void playSound(const std::string& path, int repeats) override;
     void playMusic(const std::string& path) override;
     void setTextBeep(const std::vector<std::string>& paths) override;
+    bool playVideo(const std::string& name) override;
     void appendText(const std::string& text) override;
     void clearText(bool full) override;
     void showChoice(const std::vector<std::string>& options) override;
@@ -160,6 +162,20 @@ private:
     float revealChars_ = 0;
     size_t revealTotal_ = 0;
     bool revealActive_ = false;
+    // video ("video name"): MPEG-1 frames, a slideshow, or sound only, full screen
+    std::unique_ptr<vn::VideoDecoder> vid_;
+    std::vector<vn::Still> stills_;
+    int stillIdx_ = -1;
+    gfx::TexPtr stillTex_;
+    bool videoOn_ = false, videoAudio_ = false, vidEnded_ = false, vidTexOk_ = false;
+    u64 videoStart_ = 0, vidEndAt_ = 0;
+    double vidLastTime_ = -1;
+    C3D_Tex vidTex_[2];
+    Tex3DS_SubTexture vidSub_;
+    int vidCur_ = -1;
+    void updateVideo(const ui::Input& in);
+    void stopVideo();
+    void drawVideo();
     std::vector<std::string> textBeeps_;  // "beep" command: looped while text is typed
     int beepPara_ = -1;                   // paragraph whose beep is playing, -1 = none
     int fontSizeUsed_ = 0;

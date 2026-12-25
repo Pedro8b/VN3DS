@@ -14,6 +14,7 @@ struct RenpyImportStats {
     int scrFiles = 0;       // .scr files written
     int labels = 0, says = 0, menus = 0, jumps = 0, calls = 0;
     int images = 0, sounds = 0;       // asset files copied
+    std::vector<std::string> videos;  // out/video/ files copied as is (to be transcoded, see below)
     int unsupported = 0;              // statements that were skipped or approximated
     int width = 0, height = 0;        // game resolution
     std::string title;
@@ -25,6 +26,10 @@ struct RenpyImportOptions {
     // Smaller files load much faster on the console. 0 = keep the original size.
     int maxWidth = 400, maxHeight = 240;
     int jpegQuality = 90;  // backgrounds are stored as JPEG, sprites as PNG
+    // Videos (renpy.movie_cutscene): false = skipped. true = the script gets "video name"
+    // and the source file is copied to out/video/ unchanged; the caller then transcodes
+    // it to name.m1v + audio or name.stills (VN3DS cannot play webm), see video.h.
+    bool videos = false;
 };
 
 // Progress: stage name, done, total. Return false to cancel.

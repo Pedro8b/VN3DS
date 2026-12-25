@@ -162,6 +162,9 @@ void ScriptEngine::parseLine(const std::string& raw, Cmd& c) {
         c.op = C_SOUND;
         auto a = tokens(rest, 2, nullptr);
         c.a = {a.size() > 0 ? a[0] : "~", a.size() > 1 ? a[1] : "1"};
+    } else if (name == "video") {
+        c.op = C_VIDEO;
+        c.a = {trim(rest)};
     } else if (name == "beep") {
         c.op = C_BEEP;
         for (auto& p : tokens(rest, 16, nullptr))
@@ -457,6 +460,12 @@ void ScriptEngine::exec(const Cmd& c, bool fast) {
         case C_SOUND:
             if (!fast) host_.playSound(replaceVars(c.a[0]), atoi(c.a[1].c_str()));
             return;
+        case C_VIDEO: {
+            if (fast) return;
+            if (flush(fast)) return;
+            if (host_.playVideo(replaceVars(c.a[0]))) state_ = WAIT_FX;
+            return;
+        }
         case C_BEEP: {
             std::vector<std::string> paths;
             for (auto& p : c.a) paths.push_back(replaceVars(p));

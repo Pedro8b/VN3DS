@@ -14,6 +14,7 @@
 #include "../../source/core/image.h"
 #include "../../source/core/save.h"
 #include "../../source/core/script.h"
+#include "../../source/core/video.h"
 #include "../../source/core/vfs.h"
 
 using namespace vn;
@@ -44,7 +45,7 @@ struct TestHost : ScriptHost {
     Novel& novel;
     bool decode;
     std::set<std::string> seenImg, seenSnd, missing, failed;
-    int beeps = 0, texts = 0, choices = 0, bgs = 0, sprites = 0, sounds = 0, musics = 0;
+    int videos = 0, beeps = 0, texts = 0, choices = 0, bgs = 0, sprites = 0, sounds = 0, musics = 0;
     std::string lastErr;
     TestHost(Novel& n, bool d) : novel(n), decode(d) {}
 
@@ -72,6 +73,13 @@ struct TestHost : ScriptHost {
         Image out = scaleImage(img, std::max(1, (int)(img.w * sc + 0.5f)), std::max(1, (int)(img.h * sc + 0.5f)));
         (void)out;
     }
+    void checkSoundRoot(const std::string& p) {
+        if (!decode) return;
+        auto s = novel.openRoot(p);
+        auto d = s ? openAudio(std::move(s), p) : nullptr;
+        std::vector<int16_t> buf(2048 * 2);
+        if (!d || d->read(buf.data(), 2048) <= 0) failed.insert(p);
+    }
     void checkSound(const std::string& p) {
         if (p.empty() || p == "~") return;
         if (!seenSnd.insert(p).second) return;
@@ -98,6 +106,40 @@ struct TestHost : ScriptHost {
     bool flushGraphics(bool instant) override { bool d = dirty; dirty = false; return d && !instant; }
     void playSound(const std::string& p, int) override { sounds++; checkSound(p); }
     void playMusic(const std::string& p) override { musics++; checkSound(p); }
+    bool playVideo(const std::string& name) override {
+        videos++;
+        std::string audio;
+        for (const char* e : {".opus", ".ogg", ".wav", ".mp3"})
+            if (audio.empty() && novel.openRoot("video/" + name + e)) audio = name + e;
+        int frames = 0, w = 0, h = 0;
+        double fps = 0;
+        if (auto s = novel.openRoot("video/" + name + ".m1v")) {
+            vn::VideoDecoder d;
+            if (d.open(std::move(s))) {
+                w = d.width(), h = d.height(), fps = d.fps();
+                std::vector<uint8_t> rgba((size_t)w * h * 4);
+                while (d.next()) {
+                    if (decode) d.toRgba(rgba.data(), w * 4);
+                    frames++;
+                }
+            }
+        } else if (auto st = novel.openRoot("video/" + name + ".stills")) {
+            std::vector<uint8_t> b;
+            st->readAll(b);
+            for (auto& x : vn::parseStills(std::string(b.begin(), b.end()))) {
+                auto f = novel.openRoot("video/" + x.file);
+                vn::Image im;
+                if (f && vn::decodeImage(*f, im)) frames++, w = im.w, h = im.h;
+                else missing.insert("video still: " + x.file);
+            }
+        } else if (audio.empty()) {
+            missing.insert("video: " + name);
+            return false;
+        }
+        if (getenv("HT_TEXT")) printf("VIDEO[%s %dx%d %.0ffps frames=%d audio=%s]\n", name.c_str(), w, h, fps, frames, audio.c_str());
+        if (!audio.empty()) checkSoundRoot("video/" + audio);
+        return frames > 0 || !audio.empty();
+    }
     void setTextBeep(const std::vector<std::string>& ps) override {
         std::string all;
         for (auto& p : ps) checkSound(p), all += (all.empty() ? "" : " ") + p;
@@ -242,9 +284,9 @@ int main(int argc, char** argv) {
         writeSave("/tmp/hosttest_save.sav", s);
         SaveState r;
         bool rl = readSave("/tmp/hosttest_save.sav", r);
-        printf("steps=%ld state=%d file=%s line=%d texts=%d choices=%d bg=%d fg=%d snd=%d mus=%d beeps=%d scripts=%zu\n", i,
+        printf("steps=%ld state=%d file=%s line=%d texts=%d choices=%d bg=%d fg=%d snd=%d mus=%d beeps=%d videos=%d scripts=%zu\n", i,
                (int)eng.state(), eng.currentFile().c_str(), eng.currentLine(), host.texts, host.choices, host.bgs,
-               host.sprites, host.sounds, host.musics, host.beeps, filesVisited.size());
+               host.sprites, host.sounds, host.musics, host.beeps, host.videos, filesVisited.size());
         printf("fx waits=%ld inline=%d last='%s'\n", fx, host.inl, host.lastInline.substr(0, 80).c_str());
         if (!mid.file.empty()) {
             // load test: replay to the saved position and check we stop there

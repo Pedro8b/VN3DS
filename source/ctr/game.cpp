@@ -24,6 +24,7 @@ static const u32 TEXT_OLD = C2D_Color32(185, 188, 205, 255);
 enum MenuId { M_RETURN, M_SAVE, M_LOAD, M_CHAPTERS, M_AUTO, M_SKIP, M_SETTINGS, M_RESTART, M_EXIT };
 
 Game::~Game() {
+    stopVideo();
     if (eng_ && !ended_ && g_config.autoSave) doSave(AUTO_SLOT, true);
     audio::stopAll();
     app_.font.setPrimary({});
@@ -369,6 +370,149 @@ void Game::playSound(const std::string& path, int repeats) {
 }
 
 void Game::setTextBeep(const std::vector<std::string>& paths) { textBeeps_ = paths; }
+
+// ---------------------------------------------------------------------------
+// Video
+
+static const int VIDEO_SLOT = 6;  // a Higurashi effect channel, unused by VNDS scripts
+
+bool Game::playVideo(const std::string& name) {
+    stopVideo();
+    if (skipping_) return false;
+    std::string base = "video/" + name;
+    videoAudio_ = false;
+    for (const char* e : {".opus", ".ogg", ".wav", ".mp3", ".flac"}) {
+        if (auto s = novel_.openRoot(base + e)) {
+            audio::play(VIDEO_SLOT, std::move(s), base + e, 1);
+            videoAudio_ = true;
+            break;
+        }
+    }
+    if (auto s = novel_.openRoot(base + ".m1v")) {
+        vid_.reset(new vn::VideoDecoder());
+        if (!vid_->open(std::move(s)) || vid_->width() > 1024 || vid_->height() > 1024) {
+            vid_.reset();
+        } else {
+            u16 tw = gfx::nextPow2((u16)vid_->width()), th = gfx::nextPow2((u16)vid_->height());
+            vidTexOk_ = C3D_TexInit(&vidTex_[0], tw, th, GPU_RGB565);
+            if (vidTexOk_ && !C3D_TexInit(&vidTex_[1], tw, th, GPU_RGB565)) {
+                C3D_TexDelete(&vidTex_[0]);
+                vidTexOk_ = false;
+            }
+            if (!vidTexOk_) {
+                vid_.reset();
+            } else {
+                for (auto& t : vidTex_) {
+                    memset(t.data, 0, t.size);
+                    C3D_TexSetFilter(&t, GPU_LINEAR, GPU_LINEAR);
+                    C3D_TexSetWrap(&t, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+                }
+                vidSub_.width = (u16)vid_->width();
+                vidSub_.height = (u16)vid_->height();
+                vidSub_.left = 0.0f;
+                vidSub_.top = 1.0f;
+                vidSub_.right = vid_->width() / (float)tw;
+                vidSub_.bottom = 1.0f - vid_->height() / (float)th;
+            }
+        }
+    } else if (auto s = novel_.openRoot(base + ".stills")) {
+        std::vector<uint8_t> b;
+        s->readAll(b);
+        stills_ = vn::parseStills(std::string(b.begin(), b.end()));
+    }
+    if (!vid_ && stills_.empty() && !videoAudio_) return false;
+    finishReveal();
+    vidEnded_ = false;
+    vidEndAt_ = 0;
+    vidLastTime_ = -1;
+    vidCur_ = -1;
+    stillIdx_ = -1;
+    videoStart_ = osGetTime();
+    videoOn_ = true;
+    return true;
+}
+
+void Game::stopVideo() {
+    if (!videoOn_ && !vid_ && !vidTexOk_) return;
+    audio::stop(VIDEO_SLOT);
+    vid_.reset();
+    if (vidTexOk_) {
+        gfx::deferFree(vidTex_[0]);
+        gfx::deferFree(vidTex_[1]);
+        vidTexOk_ = false;
+    }
+    stills_.clear();
+    stillTex_.reset();
+    bool was = videoOn_;
+    videoOn_ = false;
+    if (was && eng_ && eng_->state() == vn::Engine::WAIT_FX) eng_->resume();
+}
+
+void Game::updateVideo(const ui::Input& in) {
+    if ((in.down & (KEY_A | KEY_B | KEY_START | KEY_X)) || in.tapped || (in.held & KEY_R)) {
+        stopVideo();
+        return;
+    }
+    u64 now = osGetTime();
+    double t = (now - videoStart_) / 1000.0;
+    bool audioOn = videoAudio_ && audio::isPlaying(VIDEO_SLOT);
+    if (vid_) {
+        // decode up to the frame due now; when late, skip conversions (at most 4 decodes a frame)
+        double step = vid_->fps() > 0 ? 1.0 / vid_->fps() : 1.0 / 24;
+        bool got = false;
+        for (int i = 0; i < 4 && !vidEnded_ && (vidLastTime_ < 0 || vidLastTime_ + step <= t); i++) {
+            if (!vid_->next()) {
+                vidEnded_ = true;
+                break;
+            }
+            vidLastTime_ = vid_->frameTime();
+            got = true;
+        }
+        if (got) {
+            int next = (vidCur_ + 1) & 1;
+            vid_->toRgb565Tiled((u16*)vidTex_[next].data, vidTex_[next].width);
+            C3D_TexFlush(&vidTex_[next]);
+            vidCur_ = next;
+        }
+        if (vidEnded_) {
+            if (!vidEndAt_) vidEndAt_ = now;
+            if (!audioOn || now - vidEndAt_ > 1000) stopVideo();
+        }
+    } else if (!stills_.empty()) {
+        int idx = 0;
+        for (size_t i = 0; i < stills_.size(); i++)
+            if (stills_[i].ms <= t * 1000) idx = (int)i;
+        if (idx != stillIdx_) {
+            stillIdx_ = idx;
+            vn::Image im;
+            auto s = novel_.openRoot("video/" + stills_[idx].file);
+            if (s && vn::decodeImage(*s, im) && im.w <= 1024 && im.h <= 1024) {
+                auto tex = std::make_shared<gfx::Texture>();
+                if (tex->create(im)) stillTex_ = tex;
+            }
+        }
+        bool over = videoAudio_ ? !audioOn : t * 1000 > stills_.back().ms + 3000;
+        if (over) stopVideo();
+    } else if (!audioOn) {
+        stopVideo();  // sound only
+    }
+}
+
+void Game::drawVideo() {
+    gfx::drawRect(0, 0, gfx::TOP_W, gfx::TOP_H, C2D_Color32(0, 0, 0, 255));
+    if (vid_ && vidCur_ >= 0) {
+        float w = vidSub_.width, h = vidSub_.height;
+        float sc = std::min(gfx::TOP_W / w, gfx::TOP_H / h);
+        C2D_Image img{&vidTex_[vidCur_], &vidSub_};
+        C2D_DrawImageAt(img, std::floor((gfx::TOP_W - w * sc) / 2), std::floor((gfx::TOP_H - h * sc) / 2), 0.5f,
+                        nullptr, sc, sc);
+    } else if (stillTex_ && stillTex_->valid()) {
+        float w = stillTex_->width(), h = stillTex_->height();
+        float sc = std::min(gfx::TOP_W / w, gfx::TOP_H / h);
+        gfx::drawImage(*stillTex_, std::floor((gfx::TOP_W - w * sc) / 2), std::floor((gfx::TOP_H - h * sc) / 2), 1.0f,
+                       w * sc, h * sc);
+    }
+}
 
 void Game::playMusic(const std::string& path) {
     wantMusic_ = (path == "~") ? "" : path;
@@ -1050,7 +1194,9 @@ void Game::update(const ui::Input& in) {
     } else {
         shakeX_ = shakeY_ = 0;
     }
-    if (overlay_ != NONE) {
+    if (videoOn_) {
+        updateVideo(in);
+    } else if (overlay_ != NONE) {
         updateOverlay(in);
         // fades keep running behind menus
         if (fadeLeft_ > 0 && --fadeLeft_ == 0) prev_ = Scene();
@@ -1280,6 +1426,10 @@ static void drawTag(ui::App& app, const std::string& s, float w) {
 }
 
 void Game::drawTop(float eye) {
+    if (videoOn_) {
+        drawVideo();
+        return;
+    }
     gfx::drawRect(0, 0, gfx::TOP_W, gfx::TOP_H, C2D_Color32(0, 0, 0, 255));
     if ((overlay_ == SAVE || overlay_ == LOAD) && slotSel_ < (int)slots_.size()) {
         drawPreview(eye, picOnTop() ? 0.0f : std::floor((gfx::TOP_W - picW_) / 2));
@@ -1304,6 +1454,13 @@ void Game::drawTop(float eye) {
 
 void Game::drawBottom() {
     gfx::drawRect(0, 0, gfx::BOT_W, gfx::BOT_H, ui::BG);
+    if (videoOn_) {
+        app_.font.setSize(13);
+        const std::string hint = "A / touch: skip video";
+        app_.font.draw(hint, std::floor((gfx::BOT_W - app_.font.measure(hint)) / 2), gfx::BOT_H / 2 - 8, ui::TEXT_DIM);
+        app_.font.setSize(fontSizeUsed_);
+        return;
+    }
     app_.font.setSize(fontSizeUsed_);
     if (picOnTop()) {
         drawTextPane(gfx::BOT_W, gfx::BOT_H - STATUS_H, layout_ == 2);

@@ -14,8 +14,11 @@ tests/run.sh                                      # synthetic game -> .rpa -> .s
 ```
 
 Pictures are scaled so the game fits 400x240 (backgrounds become JPEG, sprites PNG); use
-`--size WxH` for another size or `--full-size` to keep them. Copy the output folder to
-`sdmc:/vnds/novels/`. `renpy_import.txt` in it lists everything that was skipped or approximated.
+`--size WxH` for another size or `--full-size` to keep them. Videos (`renpy.movie_cutscene`) are
+transcoded with ffmpeg into `video/`: MPEG-1 400x240 at 24 fps plus the audio track (`--video full`,
+the default), key frames as a slideshow (`--video stills`), or skipped (`--video none`, also when
+ffmpeg is missing). Character voice beeps (`callback=`) become the VN3DS `beep` command.
+Copy the output folder to `sdmc:/vnds/novels/`. `renpy_import.txt` in it lists everything that was skipped or approximated.
 
 **Reads:** `.rpa` archives (RPA-2.0, 3.0, 3.2), `.rpy` source scripts (own parser, used when there is no `.rpyc`), compiled `.rpyc` scripts (both the RPC2 and the older single-blob format; tested on Ren'Py 8.2 output), loose files.
 
@@ -41,7 +44,10 @@ custom logic (minigames, inventories), layered images, Live2D, video.
 `source/core/renpy_*.cpp`, чтобы потом тот же код работал на 3DS как разовый импорт.
 
 Команды те же, что выше. Картинки уменьшаются так, чтобы игра влезла в 400x240 (фоны в JPEG,
-спрайты в PNG). Другой размер задаёт `--size WxH`, а `--full-size` оставляет исходный. Готовую папку копируйте в `sdmc:/vnds/novels/`. В ней же
+спрайты в PNG). Другой размер задаёт `--size WxH`, а `--full-size` оставляет исходный. Ролики
+(`renpy.movie_cutscene`) перекодируются через ffmpeg в папку `video/`: MPEG-1 400x240, 24 кадра/с и звук
+(`--video full`, по умолчанию), ключевые кадры слайдшоу (`--video stills`) или пропускаются (`--video none`,
+и когда ffmpeg нет). Бипы-голоса персонажей (`callback=`) становятся командой VN3DS `beep`. Готовую папку копируйте в `sdmc:/vnds/novels/`. В ней же
 `renpy_import.txt` со списком всего, что пропущено или упрощено.
 
 **Читает:** архивы `.rpa` (RPA-2.0, 3.0, 3.2), исходники `.rpy` (свой парсер, если нет `.rpyc`), скомпилированные `.rpyc` (формат RPC2 и старый, проверено на файлах Ren'Py 8.2), обычные файлы.
