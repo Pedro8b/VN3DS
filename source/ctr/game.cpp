@@ -452,7 +452,7 @@ bool Game::playVideo(const std::string& name) {
 // too). It fills free texture slots; the main thread shows the newest one that is due.
 void Game::videoThreadMain(void* arg) {
     Game& g = *(Game*)arg;
-    double step = g.vidStep_;
+    double step = g.vidStep_, lastShown = 0;
     while (g.vidRun_) {
         int slot = -1;
         LightLock_Lock(&g.vidLock_);
@@ -482,7 +482,9 @@ void Game::videoThreadMain(void* arg) {
         g.vidStats_.decodeMax = std::max(g.vidStats_.decodeMax, ms);
         double ft = g.vid_->frameTime();
         double now = (osGetTime() - g.videoStart_) / 1000.0;
-        if (ft + 2 * step < now) {  // too late to be shown: skip the colour conversion
+        // too late to be shown: skip the colour conversion, unless nothing was shown for a
+        // while (a slow decoder must still show some frames)
+        if (ft + 2 * step < now && now - lastShown < 0.25) {
             g.vidStats_.dropped++;
             LightLock_Lock(&g.vidLock_);
             g.vidState_[slot] = VS_FREE;
@@ -492,6 +494,7 @@ void Game::videoThreadMain(void* arg) {
         t0 = svcGetSystemTick();
         g.vid_->toRgb565Tiled((u16*)g.vidTex_[slot].data, g.vidTex_[slot].width);
         g.vidStats_.convertMs += (svcGetSystemTick() - t0) / (double)CPU_TICKS_PER_MSEC;
+        lastShown = now;
         LightLock_Lock(&g.vidLock_);
         g.vidTime_[slot] = ft;
         g.vidState_[slot] = VS_READY;
@@ -505,7 +508,8 @@ void Game::startVideoThread() {
     vidStep_ = vid_->fps() > 0 ? 1.0 / vid_->fps() : 1.0 / 24;
     vidDecoderDone_ = false;
     vidRun_ = true;
-    APT_SetAppCpuTimeLimit(80);
+    Result lr = APT_SetAppCpuTimeLimit(80);
+    if (R_FAILED(lr)) vn::logf(vn::LOG_WARN, "video: core 1 time limit not raised (%08lx)", (unsigned long)lr);
     s32 prio = 0x30;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     vidThread_ = threadCreate(videoThreadMain, this, 64 * 1024, prio + 1, 1, false);
@@ -559,11 +563,13 @@ void Game::stopVideo() {
 }
 
 void Game::updateVideo(const ui::Input& in) {
-    if ((in.down & (KEY_A | KEY_B | KEY_START | KEY_X)) || in.tapped || (in.held & KEY_R)) {
+    u64 now = osGetTime();
+    // the press that advanced to the video (often in this very frame) must not skip it
+    bool armed = now - videoStart_ > 400;
+    if (armed && ((in.down & (KEY_A | KEY_B | KEY_START | KEY_X)) || in.tapped || (in.held & KEY_R))) {
         stopVideo();
         return;
     }
-    u64 now = osGetTime();
     double t = (now - videoStart_) / 1000.0;
     bool audioOn = videoAudio_ && audio::isPlaying(VIDEO_SLOT);
     if (vid_) {
