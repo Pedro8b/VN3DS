@@ -282,6 +282,74 @@ int64_t Archive::dataOffset(int idx) const {
     return base_ + (int64_t)e.hdrOff + 30 + rd16(lh + 26) + rd16(lh + 28);
 }
 
+namespace {
+
+const uint32_t kInflateInMemoryMax = 1024 * 1024;
+
+// Deflated zip entry read on the fly. Seeking forward inflates and discards, seeking
+// backward starts over (audio decoders mostly read forward and rewind to 0).
+class InflateStream : public Stream {
+public:
+    InflateStream(std::unique_ptr<FileStream> src, int64_t size) : src_(std::move(src)), size_(size), in_(16384) {
+        restart();
+    }
+    ~InflateStream() override {
+        if (ok_) inflateEnd(&zs_);
+    }
+    size_t read(void* dst, size_t n) override {
+        if (!ok_ || pos_ >= size_) return 0;
+        if ((int64_t)n > size_ - pos_) n = (size_t)(size_ - pos_);
+        zs_.next_out = (Bytef*)dst;
+        zs_.avail_out = (uInt)n;
+        while (zs_.avail_out > 0) {
+            if (zs_.avail_in == 0) {
+                size_t got = src_->read(in_.data(), in_.size());
+                if (got == 0) break;
+                zs_.next_in = in_.data();
+                zs_.avail_in = (uInt)got;
+            }
+            int r = inflate(&zs_, Z_NO_FLUSH);
+            if (r == Z_STREAM_END) break;
+            if (r != Z_OK && r != Z_BUF_ERROR) {
+                ok_ = false;
+                break;
+            }
+        }
+        size_t done = n - zs_.avail_out;
+        pos_ += (int64_t)done;
+        return done;
+    }
+    bool seek(int64_t off, int whence) override {
+        int64_t t = whence == SEEK_SET ? off : whence == SEEK_CUR ? pos_ + off : size_ + off;
+        if (t < 0 || t > size_) return false;
+        if (t < pos_ && !restart()) return false;
+        uint8_t skip[4096];
+        while (pos_ < t) {
+            size_t n = (size_t)std::min<int64_t>((int64_t)sizeof skip, t - pos_);
+            if (read(skip, n) != n) return false;
+        }
+        return true;
+    }
+    int64_t tell() override { return pos_; }
+    int64_t size() override { return size_; }
+
+private:
+    bool restart() {
+        if (ok_) inflateEnd(&zs_);
+        memset(&zs_, 0, sizeof zs_);
+        pos_ = 0;
+        ok_ = src_->seek(0, SEEK_SET) && inflateInit2(&zs_, -MAX_WBITS) == Z_OK;
+        return ok_;
+    }
+    std::unique_ptr<FileStream> src_;
+    int64_t size_, pos_ = 0;
+    std::vector<uint8_t> in_;
+    z_stream zs_;
+    bool ok_ = false;
+};
+
+}  // namespace
+
 std::unique_ptr<Stream> Archive::open(int idx) const {
     int64_t dataOff = dataOffset(idx);
     if (dataOff < 0) return nullptr;
@@ -293,6 +361,9 @@ std::unique_ptr<Stream> Archive::open(int idx) const {
     }
     auto src = FileStream::open(path_, dataOff, (int64_t)e.csize);
     if (!src) return nullptr;
+    // Big entries (music, videos) are inflated while they are read: holding a whole
+    // inflated song in memory (twice, while switching tracks) runs an Old 3DS out of memory.
+    if (e.size > kInflateInMemoryMax) return std::unique_ptr<Stream>(new InflateStream(std::move(src), (int64_t)e.size));
     std::vector<uint8_t> comp((size_t)e.csize), out((size_t)e.size);
     if (src->read(comp.data(), comp.size()) != comp.size()) return nullptr;
     z_stream zs;

@@ -15,10 +15,22 @@ namespace importer {
 
 static const char* PARTIAL = "import.partial";
 
+static std::string parentOf(const std::string& p) {
+    size_t s = p.find_last_of('/');
+    return s == std::string::npos ? std::string() : p.substr(0, s);
+}
+
 std::string outputFor(const std::string& renpyPath) {
     std::string p = renpyPath;
     while (p.size() > 1 && p.back() == '/') p.pop_back();
-    return p + " (VN3DS)";
+    // next to the game, in the novels folder itself so the library lists it (a game found
+    // one level deeper, e.g. novels/Archive/Game/, is converted into novels/Game (VN3DS))
+    std::string parent = parentOf(p), out = p + " (VN3DS)";
+    bool inRoot = false;
+    for (auto& r : g_config.allNovelDirs())
+        if (vn::normPath(r) == vn::normPath(parent)) inRoot = true;
+    if (!inRoot && !parentOf(parent).empty()) out = vn::joinPath(parentOf(parent), vn::baseName(p) + " (VN3DS)");
+    return out;
 }
 
 bool isImported(const std::string& renpyPath) {

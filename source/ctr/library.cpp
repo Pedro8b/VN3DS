@@ -10,24 +10,33 @@ static const float ROW_H = 44, LIST_Y = 4, LIST_H = gfx::BOT_H - 20;
 
 void Library::refresh() {
     entries_ = vn::Novel::scan(g_config.allNovelDirs());
-    // Ren'Py games that are not converted yet: picking one starts the import.
+    // Ren'Py games that are not converted yet: picking one starts the import. Also one
+    // level deeper, for archives unpacked into a folder of their own
+    // (novels/Some.zip-folder/Some Game/game/...).
     std::vector<vn::NovelEntry> rp;
-    for (auto& r : g_config.allNovelDirs()) {
-        if (!vn::dirExists(r)) continue;
-        for (auto& n : vn::listDir(r, true, false)) {
-            std::string path = vn::joinPath(r, n);
-            bool known = false;
-            for (auto& e : entries_)
-                if (e.path == path) known = true;
-            for (auto& e : rp)
-                if (e.path == path) known = true;
-            if (known || importer::isImported(path) || !vn::looksLikeRenpy(path)) continue;
+    auto consider = [&](const std::string& path, const std::string& name, int depth, auto& self) -> void {
+        for (auto& e : entries_)
+            if (e.path == path) return;
+        for (auto& e : rp)
+            if (e.path == path) return;
+        if (vn::looksLikeRenpy(path)) {
+            bool done = importer::isImported(path);
+            vn::logf(vn::LOG_INFO, "Ren'Py game: %s%s", path.c_str(), done ? " (already converted)" : "");
+            if (done) return;
             vn::NovelEntry e;
             e.path = path;
-            e.title = n;
+            e.title = name;
             e.layout = RENPY_LAYOUT;
             rp.push_back(e);
+            return;
         }
+        if (depth > 0 || vn::Novel::probe(path).title.size()) return;
+        for (auto& n : vn::listDir(path, true, false))
+            if (n != "game") self(vn::joinPath(path, n), n, depth + 1, self);
+    };
+    for (auto& r : g_config.allNovelDirs()) {
+        if (!vn::dirExists(r)) continue;
+        for (auto& n : vn::listDir(r, true, false)) consider(vn::joinPath(r, n), n, 0, consider);
     }
     entries_.insert(entries_.end(), rp.begin(), rp.end());
     icons_.clear();
