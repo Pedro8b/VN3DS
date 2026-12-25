@@ -12,8 +12,14 @@
 #include "audio.h"
 #include "config.h"
 #include "game.h"
+#include "importer.h"
 #include "library.h"
 #include "ui.h"
+
+// The video converter (libvpx) needs more than the default 32 KB of stack.
+extern "C" {
+u32 __stacksize__ = 256 * 1024;
+}
 
 static FILE* g_log = nullptr;
 
@@ -110,7 +116,19 @@ int main() {
             }
         } else {
             vn::NovelEntry chosen;
-            if (library.update(in, chosen)) {
+            bool picked = library.update(in, chosen);
+            if (picked && chosen.layout == RENPY_LAYOUT) {
+                std::string msg;
+                bool ok = importer::run(app, chosen.path, chosen.title, msg);
+                library.refresh();
+                library.setMessage(msg);
+                picked = false;
+                if (ok) {
+                    vn::NovelEntry e = vn::Novel::probe(importer::outputFor(chosen.path));
+                    if (!e.title.empty()) chosen = e, picked = true;
+                }
+            }
+            if (picked) {
                 drawLoading(app, chosen.title);
                 game.reset(new Game(app));
                 std::string err;

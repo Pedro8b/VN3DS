@@ -10,6 +10,8 @@
 #include "../../source/core/renpy_archive.h"
 #include "../../source/core/renpy_convert.h"
 #include "../../source/core/util.h"
+#include "../../source/core/vfs.h"
+#include "../../source/core/video_transcode.h"
 
 using namespace vn;
 
@@ -197,14 +199,16 @@ int main(int argc, char** argv) {
         else pos.push_back(argv[i]);
     }
     if (pos.size() != 2) {
-        fprintf(stderr, "usage: rpy2vnds [--size WxH | --full-size] [--video full|stills|none]\n"
+        fprintf(stderr, "usage: rpy2vnds [--size WxH | --full-size] [--video full|stills|none|native|native-stills]\n"
                         "                <renpy game folder> <output folder>\n"
-                        "       (pictures are scaled to fit 400x240 by default; videos need ffmpeg)\n"
+                        "       (pictures are scaled to fit 400x240 by default; videos need ffmpeg,\n"
+                        "        except native: the built-in WebM converter that also runs on the 3DS)\n"
                         "       rpy2vnds --list <archive.rpa>\n"
                         "       rpy2vnds --dump <script.rpyc> [n]\n");
         return 2;
     }
-    if (videoMode != "none" && !haveFfmpeg()) {
+    bool native = videoMode == "native" || videoMode == "native-stills";
+    if (videoMode != "none" && !native && !haveFfmpeg()) {
         fprintf(stderr, "note: ffmpeg not found, videos are skipped\n");
         videoMode = "none";
     }
@@ -221,7 +225,16 @@ int main(int argc, char** argv) {
         progress(nullptr, "videos", (int)i, (int)st.videos.size());
         std::string src = joinPath(pos[1], st.videos[i]);
         std::string base = stripExt(src);
-        if (videoMode == "stills" ? transcodeStills(src, base) : transcodeFull(src, base)) videosOk++;
+        bool ok;
+        if (native) {
+            std::string err;
+            ok = transcodeWebm(FileStream::open(src), base, videoMode == "native" ? VIDEO_FULL : VIDEO_STILLS, 400, 240,
+                               nullptr, nullptr, err);
+            if (!ok) fprintf(stderr, "%s: %s\n", src.c_str(), err.c_str());
+        } else {
+            ok = videoMode == "stills" ? transcodeStills(src, base) : transcodeFull(src, base);
+        }
+        if (ok) videosOk++;
         remove(src.c_str());
     }
     if (!st.videos.empty()) fprintf(stderr, "\n%d of %zu videos converted (%s)\n", videosOk, st.videos.size(), videoMode.c_str());

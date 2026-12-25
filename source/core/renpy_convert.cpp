@@ -3110,7 +3110,7 @@ bool looksLikeRenpy(const std::string& path) {
     std::string g = dirExists(joinPath(path, "game")) ? joinPath(path, "game") : path;
     for (auto& f : listDir(g, false, true)) {
         std::string e = fileExt(f);
-        if (e == "rpa" || e == "rpyc") return true;
+        if (e == "rpa" || e == "rpyc" || e == "rpy") return true;
     }
     return false;
 }

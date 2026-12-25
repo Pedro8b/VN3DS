@@ -13,10 +13,14 @@ include $(DEVKITARM)/3ds_rules
 TARGET      := VN3DS
 BUILD       := build
 WEBP        := source/third_party/libwebp/src
+VPX         := source/third_party/libvpx
 SOURCES     := source/core source/ctr source/third_party/faad2 source/third_party/wavpack \
-               $(WEBP)/dec $(WEBP)/dsp $(WEBP)/utils
+               $(WEBP)/dec $(WEBP)/dsp $(WEBP)/utils \
+               $(VPX) $(VPX)/vpx/src $(VPX)/vpx_mem $(VPX)/vpx_scale $(VPX)/vpx_scale/generic \
+               $(VPX)/vpx_dsp $(VPX)/vpx_util $(VPX)/vp8 $(VPX)/vp8/common $(VPX)/vp8/common/generic \
+               $(VPX)/vp8/decoder $(VPX)/vp9 $(VPX)/vp9/common $(VPX)/vp9/decoder
 DATA        := data
-INCLUDES    := source/third_party/faad2 source/third_party/wavpack source/third_party/libwebp
+INCLUDES    := source/third_party/faad2 source/third_party/wavpack source/third_party/libwebp $(VPX)
 GRAPHICS    :=
 GFXBUILD    := $(BUILD)
 ROMFS       := romfs
