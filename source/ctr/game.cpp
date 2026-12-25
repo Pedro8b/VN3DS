@@ -389,6 +389,12 @@ bool Game::playVideo(const std::string& name) {
     videoAudio_ = false;
     for (const char* e : {".wav", ".opus", ".ogg", ".mp3", ".flac"}) {
         if (auto s = novel_.openRoot(base + e)) {
+            // read the whole sound first (a few MB for a short clip) so the audio thread never
+            // waits on the SD card while the video is read from it
+            if (s->size() > 0 && s->size() < 24 * 1024 * 1024 && !s->data()) {
+                std::vector<uint8_t> all;
+                if (s->readAll(all)) s.reset(new vn::MemStream(std::move(all)));
+            }
             audio::play(VIDEO_SLOT, std::move(s), base + e, 1);
             videoAudio_ = true;
             break;
@@ -400,12 +406,11 @@ bool Game::playVideo(const std::string& name) {
             vid_.reset();
         } else {
             u16 tw = gfx::nextPow2((u16)vid_->width()), th = gfx::nextPow2((u16)vid_->height());
-            vidTexOk_ = C3D_TexInit(&vidTex_[0], tw, th, GPU_RGB565);
-            if (vidTexOk_ && !C3D_TexInit(&vidTex_[1], tw, th, GPU_RGB565)) {
-                C3D_TexDelete(&vidTex_[0]);
-                vidTexOk_ = false;
-            }
+            int made = 0;
+            while (made < VSLOTS && C3D_TexInit(&vidTex_[made], tw, th, GPU_RGB565)) made++;
+            vidTexOk_ = made == VSLOTS;
             if (!vidTexOk_) {
+                for (int i = 0; i < made; i++) C3D_TexDelete(&vidTex_[i]);
                 vid_.reset();
             } else {
                 for (auto& t : vidTex_) {
@@ -438,22 +443,114 @@ bool Game::playVideo(const std::string& name) {
     stillIdx_ = -1;
     videoStart_ = osGetTime();
     videoOn_ = true;
+    if (vid_) startVideoThread();
     return true;
+}
+
+// The MPEG decoder runs on its own thread, on the system core when it can get it (the
+// Old 3DS app core alone is too slow for 24 fps plus drawing; the sound then stutters
+// too). It fills free texture slots; the main thread shows the newest one that is due.
+void Game::videoThreadMain(void* arg) {
+    Game& g = *(Game*)arg;
+    double step = g.vidStep_;
+    while (g.vidRun_) {
+        int slot = -1;
+        LightLock_Lock(&g.vidLock_);
+        for (int i = 0; i < VSLOTS; i++)
+            if (g.vidState_[i] == VS_FREE) {
+                slot = i;
+                g.vidState_[i] = VS_BUSY;
+                break;
+            }
+        LightLock_Unlock(&g.vidLock_);
+        if (slot < 0) {
+            svcSleepThread(2 * 1000 * 1000);
+            continue;
+        }
+        u64 t0 = svcGetSystemTick();
+        bool ok = g.vid_->next();
+        double ms = (svcGetSystemTick() - t0) / (double)CPU_TICKS_PER_MSEC;
+        if (!ok) {
+            LightLock_Lock(&g.vidLock_);
+            g.vidState_[slot] = VS_FREE;
+            LightLock_Unlock(&g.vidLock_);
+            g.vidDecoderDone_ = true;
+            break;
+        }
+        g.vidStats_.frames++;
+        g.vidStats_.decodeMs += ms;
+        g.vidStats_.decodeMax = std::max(g.vidStats_.decodeMax, ms);
+        double ft = g.vid_->frameTime();
+        double now = (osGetTime() - g.videoStart_) / 1000.0;
+        if (ft + 2 * step < now) {  // too late to be shown: skip the colour conversion
+            g.vidStats_.dropped++;
+            LightLock_Lock(&g.vidLock_);
+            g.vidState_[slot] = VS_FREE;
+            LightLock_Unlock(&g.vidLock_);
+            continue;
+        }
+        t0 = svcGetSystemTick();
+        g.vid_->toRgb565Tiled((u16*)g.vidTex_[slot].data, g.vidTex_[slot].width);
+        g.vidStats_.convertMs += (svcGetSystemTick() - t0) / (double)CPU_TICKS_PER_MSEC;
+        LightLock_Lock(&g.vidLock_);
+        g.vidTime_[slot] = ft;
+        g.vidState_[slot] = VS_READY;
+        LightLock_Unlock(&g.vidLock_);
+    }
+}
+
+void Game::startVideoThread() {
+    LightLock_Init(&vidLock_);
+    for (int i = 0; i < VSLOTS; i++) vidState_[i] = VS_FREE;
+    vidStep_ = vid_->fps() > 0 ? 1.0 / vid_->fps() : 1.0 / 24;
+    vidDecoderDone_ = false;
+    vidRun_ = true;
+    APT_SetAppCpuTimeLimit(80);
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    vidThread_ = threadCreate(videoThreadMain, this, 64 * 1024, prio + 1, 1, false);
+    vidThreadCore1_ = vidThread_ != nullptr;
+    if (!vidThread_) vidThread_ = threadCreate(videoThreadMain, this, 64 * 1024, prio + 1, -2, false);
+    if (!vidThread_) {
+        vn::logf(vn::LOG_ERROR, "video: cannot start the decoder thread");
+        vidRun_ = false;
+        vidDecoderDone_ = true;
+    }
+}
+
+void Game::stopVideoThread() {
+    if (vidThread_) {
+        vidRun_ = false;
+        threadJoin(vidThread_, U64_MAX);
+        threadFree(vidThread_);
+        vidThread_ = nullptr;
+        APT_SetAppCpuTimeLimit(30);
+    }
 }
 
 void Game::stopVideo() {
     if (!videoOn_ && !vid_ && !vidTexOk_) return;
     audio::stop(VIDEO_SLOT);
+    stopVideoThread();
     vid_.reset();
     if (vidTexOk_) {
-        gfx::deferFree(vidTex_[0]);
-        gfx::deferFree(vidTex_[1]);
+        for (auto& t : vidTex_) gfx::deferFree(t);
         vidTexOk_ = false;
     }
     stills_.clear();
     stillTex_.reset();
     bool was = videoOn_;
     videoOn_ = false;
+    if (was && vidStats_.frames > 0)
+        vn::logf(vn::LOG_INFO,
+                 "video: %d frames decoded, %d dropped, %d shown in %.1f s, decode avg %.1f ms max %.1f ms, "
+                 "convert avg %.1f ms, audio underruns %d, audio thread on %s, decoder on %s",
+                 vidStats_.frames, vidStats_.dropped, vidStats_.shown, (osGetTime() - videoStart_) / 1000.0,
+                 vidStats_.decodeMs / vidStats_.frames, vidStats_.decodeMax,
+                 vidStats_.frames > vidStats_.dropped ? vidStats_.convertMs / (vidStats_.frames - vidStats_.dropped) : 0.0,
+                 audio::underruns(VIDEO_SLOT), audio::onSysCore() ? "core 1" : "app core",
+                 vidThreadCore1_ ? "core 1" : "app core");
+    vidStats_ = VidStats();
     if (musicPausedForVideo_) {
         musicPausedForVideo_ = false;
         musicDirty_ = true;  // restarts wantMusic_ (not playing any more)
@@ -470,23 +567,27 @@ void Game::updateVideo(const ui::Input& in) {
     double t = (now - videoStart_) / 1000.0;
     bool audioOn = videoAudio_ && audio::isPlaying(VIDEO_SLOT);
     if (vid_) {
-        // decode up to the frame due now; when late, skip conversions (at most 4 decodes a frame)
-        double step = vid_->fps() > 0 ? 1.0 / vid_->fps() : 1.0 / 24;
-        bool got = false;
-        for (int i = 0; i < 4 && !vidEnded_ && (vidLastTime_ < 0 || vidLastTime_ + step <= t); i++) {
-            if (!vid_->next()) {
-                vidEnded_ = true;
-                break;
-            }
-            vidLastTime_ = vid_->frameTime();
-            got = true;
+        int pick = -1;
+        bool anyReady = false;
+        LightLock_Lock(&vidLock_);
+        for (int i = 0; i < VSLOTS; i++)
+            if (vidState_[i] == VS_RETIRED) vidState_[i] = VS_FREE;  // its last frame has been drawn
+        for (int i = 0; i < VSLOTS; i++) {
+            if (vidState_[i] != VS_READY) continue;
+            anyReady = true;
+            if (vidTime_[i] <= t + 0.01 && (pick < 0 || vidTime_[i] > vidTime_[pick])) pick = i;
         }
-        if (got) {
-            int next = (vidCur_ + 1) & 1;
-            vid_->toRgb565Tiled((u16*)vidTex_[next].data, vidTex_[next].width);
-            C3D_TexFlush(&vidTex_[next]);
-            vidCur_ = next;
+        if (pick >= 0) {
+            for (int i = 0; i < VSLOTS; i++)  // older frames that were never shown
+                if (vidState_[i] == VS_READY && vidTime_[i] < vidTime_[pick]) vidState_[i] = VS_FREE;
+            if (vidCur_ >= 0) vidState_[vidCur_] = VS_RETIRED;
+            vidState_[pick] = VS_SHOWN;
+            vidCur_ = pick;
+            vidStats_.shown++;
         }
+        LightLock_Unlock(&vidLock_);
+        if (pick >= 0) C3D_TexFlush(&vidTex_[pick]);
+        if (vidDecoderDone_ && !anyReady) vidEnded_ = true;
         if (vidEnded_) {
             if (!vidEndAt_) vidEndAt_ = now;
             if (!audioOn || now - vidEndAt_ > 1000) stopVideo();

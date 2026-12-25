@@ -171,7 +171,23 @@ private:
     bool musicPausedForVideo_ = false;
     u64 videoStart_ = 0, vidEndAt_ = 0;
     double vidLastTime_ = -1;
-    C3D_Tex vidTex_[2];
+    struct VidStats {
+        int frames = 0, shown = 0, dropped = 0;
+        double decodeMs = 0, decodeMax = 0, convertMs = 0;
+    } vidStats_;
+    enum { VSLOTS = 4 };
+    enum { VS_FREE, VS_BUSY, VS_READY, VS_SHOWN, VS_RETIRED };
+    C3D_Tex vidTex_[VSLOTS];
+    int vidState_[VSLOTS] = {0};
+    double vidTime_[VSLOTS] = {0};
+    LightLock vidLock_;
+    Thread vidThread_ = nullptr;
+    volatile bool vidRun_ = false, vidDecoderDone_ = false;
+    bool vidThreadCore1_ = false;
+    double vidStep_ = 1.0 / 24;
+    static void videoThreadMain(void* arg);
+    void startVideoThread();
+    void stopVideoThread();
     Tex3DS_SubTexture vidSub_;
     int vidCur_ = -1;
     void updateVideo(const ui::Input& in);

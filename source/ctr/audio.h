@@ -24,5 +24,9 @@ void stopAll();
 bool isPlaying(int slot);
 void setCategoryVolumes(float music, float sound);  // 0..1
 std::string lastError();
+// Times the slot ran dry (all buffers played, decoder not finished) since its last play().
+int underruns(int slot);
+// Whether the audio thread runs on the system core (core 1).
+bool onSysCore();
 
 }  // namespace audio

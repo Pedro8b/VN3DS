@@ -31,6 +31,8 @@ struct SlotState {
     ndspWaveBuf wb[NBUF];
     int16_t* mem[NBUF] = {nullptr};
     volatile bool playing = false;
+    volatile int underruns = 0;
+    bool dry = false;
 };
 
 SlotState g_slots[NUM_SLOTS];
@@ -40,6 +42,7 @@ volatile bool g_running = false;
 volatile bool g_volDirty = false;
 volatile float g_catVol[2] = {0.7f, 1.0f};
 bool g_ok = false;
+bool g_sysCore = false;
 std::string g_lastError;
 
 float categoryVolume(int slot) { return g_catVol[slot < SOUND ? 0 : 1]; }
@@ -76,6 +79,8 @@ void startRequest(SlotState& s, std::unique_ptr<vn::Stream> stream, const std::s
         return;
     }
     s.channels = s.dec->channels();
+    s.underruns = 0;
+    s.dry = false;
     s.gain = gain;
     ndspChnReset(s.ch);
     ndspChnSetInterp(s.ch, NDSP_INTERP_POLYPHASE);
@@ -168,7 +173,11 @@ void threadMain(void*) {
                 applyMix(s);
             }
             fill(s);
-            s.playing = (s.dec && !s.decEnded) || anyQueued(s);
+            bool queued = anyQueued(s);
+            bool dry = s.dec && !s.decEnded && !queued;
+            if (dry && !s.dry) s.underruns = s.underruns + 1;
+            s.dry = dry;
+            s.playing = (s.dec && !s.decEnded) || queued;
             if (!s.playing && s.dec) s.dec.reset();  // release file handles
         }
         LightEvent_Wait(&g_event);
@@ -198,6 +207,8 @@ bool init() {
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     // Prefer the syscore (core 1) so decoding never stalls rendering.
     g_thread = threadCreate(threadMain, nullptr, 64 * 1024, prio - 1, 1, false);
+    g_sysCore = g_thread != nullptr;
+    vn::logf(vn::LOG_INFO, "audio thread on %s", g_sysCore ? "core 1" : "the app core");
     if (!g_thread) g_thread = threadCreate(threadMain, nullptr, 64 * 1024, prio - 1, -2, false);
     g_ok = g_thread != nullptr;
     return g_ok;
@@ -264,5 +275,9 @@ void setCategoryVolumes(float music, float sound) {
 }
 
 std::string lastError() { return g_lastError; }
+
+int underruns(int slot) { return slot >= 0 && slot < NUM_SLOTS ? g_slots[slot].underruns : 0; }
+
+bool onSysCore() { return g_sysCore; }
 
 }  // namespace audio
