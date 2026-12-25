@@ -209,6 +209,10 @@ struct ScreenDef {
     std::vector<ScreenButton> buttons;
     std::vector<std::string> uses;  // "use other_screen"
     bool approximate = false;       // loops / conditions were flattened
+    std::vector<std::pair<std::string, std::string>> keys;  // key <expr> action <action>
+    std::string timer, timerAction;                         // timer <seconds> action <action>
+    std::vector<std::string> adds;                          // add <image expr>
+    std::vector<std::string> python;                        // $ lines
 };
 
 struct PyLine {
@@ -240,6 +244,12 @@ private:
 
     // ---- definitions pass
     void collectDefs(Pickle& pk, int node);
+    void collectDefsDeep(Pickle& pk, int list, int depth);
+    bool keyScreen(const std::string& name, const ScreenDef& d);
+    void showDynamicImage(const std::string& expr);
+    bool randomPick(const std::string& target, const std::vector<std::string>& values, const char* cmd);
+    std::map<std::string, std::vector<std::string>> randomFuncs_;  // def f(): return random.choice([...])
+    std::map<std::string, std::vector<std::string>> varValues_;    // possible string values of a variable
     bool collectLabels(Pickle& pk, int list, const std::string& scr);
     void defineImage(const std::vector<std::string>& name, const std::string& code);
     void definePython(const std::string& code, bool init);
@@ -637,9 +647,53 @@ void Converter::definePython(const std::string& code, bool init) {
         }
     }
     if (!init) return;
-    for (auto& l : split(code, '\n')) {
+    // def f(): ... return random.choice(list) / list[random.randint(0, len(list)-1)]
+    // with list a literal of strings: the function picks one of those values.
+    std::vector<std::string> lines = split(code, '\n');
+    int base = -1;
+    for (auto& l : lines) {
         std::string s = trim(l);
+        if (s.empty() || s[0] == '#') continue;
+        int ind = (int)l.find_first_not_of(" \t");
+        if (base < 0 || ind < base) base = ind;
+    }
+    std::string fn;
+    std::map<std::string, std::vector<std::string>> lists;
+    for (auto& l : lines) {
+        std::string s = trim(l);
+        if (s.empty() || s[0] == '#') continue;
+        int ind = (int)l.find_first_not_of(" \t");
         auto t = lex(s);
+        if (ind == base) {
+            fn.clear();
+            lists.clear();
+            if (t.size() >= 4 && t[0].s == "def" && t[1].t == Tok::NAME && t[2].s == "(" && t[3].s == ")") fn = t[1].s;
+        } else if (!fn.empty() && !t.empty()) {
+            auto strList = [&](size_t from, std::vector<std::string>& out) {
+                if (from >= t.size() || t[from].s != "[") return false;
+                for (size_t j = from + 1; j < t.size() && t[j].s != "]"; j++) {
+                    if (t[j].t == Tok::STR) out.push_back(t[j].s);
+                    else if (t[j].s != ",") return false;
+                }
+                return !out.empty();
+            };
+            std::vector<std::string> vals;
+            if (t.size() >= 3 && t[0].t == Tok::NAME && t[1].s == "=" && strList(2, vals)) lists[t[0].s] = vals;
+            if (t.size() >= 2 && t[0].s == "return") {
+                std::string body;
+                for (size_t j = 1; j < t.size(); j++) body += t[j].s;
+                vals.clear();
+                for (auto& kv : lists) {
+                    if (body == "random.choice(" + kv.first + ")" || body == "renpy.random.choice(" + kv.first + ")" ||
+                        body == kv.first + "[random.randint(0,len(" + kv.first + ")-1)]" ||
+                        body == kv.first + "[renpy.random.randint(0,len(" + kv.first + ")-1)]")
+                        vals = kv.second;
+                }
+                if ((t[1].s == "random.choice" || t[1].s == "renpy.random.choice") && t.size() > 3) strList(3, vals);
+                if (!vals.empty()) randomFuncs_[fn] = vals;
+            }
+        }
+        if (ind != base) continue;  // bodies of def / class / if: not plain store variables
         if (t.size() >= 3 && t[0].t == Tok::NAME && t[1].s == "=") {
             std::string n = t[0].s;
             std::string store = "store";
@@ -669,6 +723,23 @@ bool Converter::collectLabels(Pickle& pk, int list, const std::string& scr) {
         }
     }
     return any;
+}
+
+// Init statements (screen, image, define, transform...) may be written inside a label;
+// Ren'Py still runs them at init time.
+void Converter::collectDefsDeep(Pickle& pk, int list, int depth) {
+    if (depth > 32) return;
+    for (int n : pk.seq(list)) {
+        std::string k = pk.shortName(n);
+        if (depth == 0 || k == "Init") collectDefs(pk, n);
+        if (k == "Label" || k == "While" || k == "Translate") {
+            collectDefsDeep(pk, pk.attr(n, "block"), depth + 1);
+        } else if (k == "If") {
+            for (int e : pk.seq(pk.attr(n, "entries"))) collectDefsDeep(pk, pk.item(e, 1), depth + 1);
+        } else if (k == "Menu") {
+            for (int it : pk.seq(pk.attr(n, "items"))) collectDefsDeep(pk, pk.item(it, 2), depth + 1);
+        }
+    }
 }
 
 void Converter::collectDefs(Pickle& pk, int node) {
@@ -958,7 +1029,9 @@ std::string Converter::convertText(const std::string& in) {
 }
 
 // File for a Ren'Py audio expression: "file.ogg", audio.name, name, ["a.ogg", ...].
-std::string Converter::audioPath(const std::string& expr) {
+std::string Converter::audioPath(const std::string& exprIn) {
+    std::string expr = trim(exprIn);
+    while (expr.size() >= 2 && expr.front() == '(' && expr.back() == ')') expr = trim(expr.substr(1, expr.size() - 2));
     auto t = lex(expr);
     std::string file;
     if (!t.empty() && t[0].t == Tok::STR) file = t[0].s;
@@ -1128,6 +1201,7 @@ static bool parsePair(const std::string& in, std::string& a, std::string& b) {
     std::string s = trim(in);
     if (s.size() < 2 || s.front() != '(' || s.back() != ')') return false;
     s = s.substr(1, s.size() - 2);
+    while (s.size() >= 2 && trim(s).front() == '(' && trim(s).back() == ')') s = trim(s).substr(1, trim(s).size() - 2);
     size_t c = s.find(',');
     if (c == std::string::npos) return false;
     a = s.substr(0, c);
@@ -1273,7 +1347,18 @@ void Converter::screenFromNode(Pickle& pk, int n, ScreenDef& d, int depth) {
             if (!b.action.empty() && !b.label.empty()) d.buttons.push_back(b);
             else if (!b.action.empty()) d.approximate = true;
         }
+        if (nm == "key" || nm == "timer" || nm == "add") {
+            std::string a0 = trim(pk.str(pk.item(pk.attr(n, "positional"), 0))), act;
+            for (int kv : pk.seq(pk.attr(n, "keyword")))
+                if (pk.str(pk.item(kv, 0)) == "action") act = trim(pk.str(pk.item(kv, 1)));
+            if (nm == "key" && !act.empty()) d.keys.push_back(std::make_pair(a0, act));
+            if (nm == "timer" && !act.empty()) d.timer = a0, d.timerAction = act;
+            if (nm == "add" && !a0.empty()) d.adds.push_back(a0);
+        }
         for (int c : pk.seq(pk.attr(n, "children"))) screenFromNode(pk, c, d, depth + 1);
+    } else if (k == "SLPython") {
+        for (auto& l : split(pk.pyCode(pk.attr(n, "code")), '\n'))
+            if (!trim(l).empty()) d.python.push_back(trim(l));
     } else if (k == "SLIf" || k == "SLShowIf") {
         d.approximate = true;
         for (int e : pk.seq(pk.attr(n, "entries"))) screenFromNode(pk, pk.item(e, 1), d, depth + 1);
@@ -1303,6 +1388,16 @@ void Converter::screenFromText(const std::string& src, ScreenDef& d) {
         const std::string& w = tk[0].s;
         if (w == "for" || w == "if" || w == "elif" || w == "else" || w == "showif") d.approximate = true;
         if (w == "use" && tk.size() >= 2) d.uses.push_back(tk[1].s);
+        if (w == "$") d.python.push_back(trim(t.substr(1)));
+        if (w == "key" || w == "timer" || w == "add") {
+            std::string rest = trim(t.substr(w.size()));
+            size_t ap = rest.find(" action ");
+            std::string a0 = trim(ap == std::string::npos ? rest : rest.substr(0, ap));
+            std::string act = ap == std::string::npos ? "" : trim(rest.substr(ap + 8));
+            if (w == "key" && !act.empty()) d.keys.push_back(std::make_pair(a0, act));
+            if (w == "timer" && !act.empty()) d.timer = a0, d.timerAction = act;
+            if (w == "add" && !a0.empty()) d.adds.push_back(a0);
+        }
         if (w != "textbutton" && w != "imagebutton" && w != "button" && w != "hotspot") continue;
         ScreenButton b;
         std::string image, alt;
@@ -1483,6 +1578,7 @@ bool Converter::callScreen(const std::string& name) {
         d.uses.insert(d.uses.end(), o->second.uses.begin(), o->second.uses.end());
         d.approximate |= o->second.approximate;
     }
+    if (d.buttons.empty() && (!d.keys.empty() || !d.timerAction.empty())) return keyScreen(name, d);
     if (d.buttons.empty()) {
         unsupported("call screen without buttons", name);
         return false;
@@ -1505,6 +1601,130 @@ bool Converter::callScreen(const std::string& name) {
     }
     forgetView();
     return true;
+}
+
+// A screen that waits for a key press with a timer (a quick time event). VNDS has neither, so the
+// player picks the key in a choice: the right key runs the key action, a wrong one the timer action.
+// Keys computed from a variable with known values (set by a random pick) offer all those values.
+bool Converter::keyScreen(const std::string& name, const ScreenDef& d) {
+    forgetView();
+    dirtyFull_ = true;  // redraw from the runtime state, dropping the previous round's picture
+    flushVisuals(0);
+    for (auto& a : d.adds) showDynamicImage(a);
+    if (d.keys.empty()) {  // timer alone: wait, then act
+        double secs = atof(d.timer.c_str());
+        if (secs > 0) line(strf("delay %d", (int)lround(secs * 60)));
+        screenAction(d.timerAction);
+        forgetView();
+        return true;
+    }
+    unsupported("key + timer screen (QTE as a choice)", name);
+    const std::string& keyExpr = d.keys[0].first;
+    std::string lit, var;
+    std::vector<std::string> options;  // shown text
+    std::vector<std::string> values;   // value of var that makes the option right
+    if (literalString(keyExpr, lit)) {
+        if (startsWith(lit, "K_")) lit = lit.substr(2);
+        for (auto& c : lit) c = (char)toupper((unsigned char)c);
+        options = {lit};
+    } else {
+        // the key is a variable, maybe set in the screen from another one: LoweredKey = "K_"+CurrentKey.lower()
+        std::vector<std::string> cands = {keyExpr};
+        for (auto& pl : d.python) {
+            auto t = lex(pl);
+            if (t.size() >= 3 && t[0].s == keyExpr && t[1].s == "=")
+                for (size_t j = 2; j < t.size(); j++)
+                    if (t[j].t == Tok::NAME) {
+                        std::string n = t[j].s;
+                        size_t dot = n.find('.');
+                        cands.push_back(dot == std::string::npos ? n : n.substr(0, dot));
+                    }
+        }
+        for (auto& c : cands)
+            if (varValues_.count(c) && var.empty()) var = c;
+        if (var.empty()) {
+            unsupported("key screen (key not known)", keyExpr);
+            options = {"..."};
+        } else {
+            values = varValues_[var];
+            for (auto& v : values) {
+                std::string o = v;
+                if (startsWith(o, "K_")) o = o.substr(2);
+                for (auto& c : o) c = (char)toupper((unsigned char)c);
+                options.push_back(o);
+            }
+        }
+    }
+    std::string c;
+    for (auto& o : options) {
+        std::string x = convertText(o);
+        std::replace(x.begin(), x.end(), '|', '/');
+        c += (c.empty() ? "" : "|") + x;
+    }
+    if (values.empty() && !d.timerAction.empty()) c += "|...";
+    line("choice " + c);
+    int id = ++counter_;
+    std::string mv = strf("__m%d", id), hit = strf("__q%d", id);
+    line("setvar " + mv + " = selected");
+    line("setvar " + hit + " = 0");
+    if (values.empty()) {
+        line("if " + mv + " == 1");
+        line("setvar " + hit + " = 1");
+        screenAction(d.keys[0].second);
+        line("fi");
+    } else {
+        for (size_t i = 0; i < values.size(); i++) {
+            line(strf("if %s == %d", mv.c_str(), (int)i + 1));
+            line(strf("if %s == \"%s\"", varName(var).c_str(), values[i].c_str()));
+            line("setvar " + hit + " = 1");
+            screenAction(d.keys[0].second);
+            line("fi");
+            line("fi");
+        }
+    }
+    if (!d.timerAction.empty()) {
+        line("if " + hit + " == 0");
+        screenAction(d.timerAction);
+        line("fi");
+    }
+    forgetView();
+    return true;
+}
+
+// add <expr> in a screen: a literal picture, or "[var].png" / "..." + var with known values.
+void Converter::showDynamicImage(const std::string& expr) {
+    std::string lit;
+    std::vector<std::pair<std::string, std::string>> pics;  // condition value, file
+    std::string var;
+    if (literalString(expr, lit)) {
+        pics.push_back(std::make_pair("", lit));
+    } else {
+        // join string literals and [var] interpolations: "[CurrentKey]"+".png"
+        auto t = lex(expr);
+        std::string pattern;
+        for (auto& k : t) {
+            if (k.t == Tok::STR) pattern += k.s;
+            else if (k.s != "+") return;
+        }
+        size_t a = pattern.find('['), b = pattern.find(']');
+        if (a == std::string::npos || b == std::string::npos || b < a) return;
+        var = pattern.substr(a + 1, b - a - 1);
+        if (!varValues_.count(var)) return;
+        for (auto& v : varValues_[var]) pics.push_back(std::make_pair(v, pattern.substr(0, a) + v + pattern.substr(b + 1)));
+    }
+    for (auto& p : pics) {
+        std::string f = findFile(p.second) ? p.second : findFile("images/" + p.second) ? "images/" + p.second : "";
+        if (f.empty()) continue;
+        ImageDef id;
+        id.file = toLower(normPath(f));
+        std::string file = fgPath(id, 1.0);
+        int iw = 0, ih = 0;
+        imageSize(id.file, iw, ih);
+        int x = sc((w_ - iw) / 2.0), y = sc((h_ - ih) / 2.0);
+        if (!var.empty()) line(strf("if %s == \"%s\"", varName(var).c_str(), p.first.c_str()));
+        line(strf("setimg %s %d %d", file.c_str(), x, y));
+        if (!var.empty()) line("fi");
+    }
 }
 
 // ---------------------------------------------------------------- visuals
@@ -1660,8 +1880,27 @@ void Converter::showScene(Pickle& pk, int node, bool scene) {
         }
     } else {
         if (name.empty()) return;
+        std::string rest, lit;
+        for (size_t i = 1; i < name.size(); i++) rest += (rest.empty() ? "" : " ") + name[i];
+        // show text "...": centered text on screen; VNDS shows it as a line of narration
+        if (name[0] == "text" && !scene && literalString(rest, lit)) {
+            flushVisuals(0);
+            std::string l = convertText(lit);
+            if (!l.empty() && (l[0] == '~' || l[0] == '!' || l[0] == '@')) l = " " + l;
+            line("text " + l);
+            st_.says++;
+            return;
+        }
+        // show image "file.png"
+        if (name[0] == "image" && literalString(rest, lit) && (findFile(lit) || findFile("images/" + lit))) {
+            exprDef.file = toLower(normPath(findFile(lit) ? lit : "images/" + lit));
+            exprDef.name = {tag.empty() ? "image" : tag};
+            def = &exprDef;
+            if (tag.empty()) tag = "image";
+        }
         if (tag.empty()) tag = name[0];
-        if (name.size() == 1 && name[0] == "black") {
+        if (def) {
+        } else if (name.size() == 1 && name[0] == "black") {
             exprDef.color = "#000000";
             exprDef.name = name;
             def = &exprDef;
@@ -1729,7 +1968,7 @@ void Converter::hide(Pickle& pk, int node) {
     std::string tag;
     if (pk.len(imspec) >= 6 && !pk.isNone(pk.item(imspec, 2))) tag = pk.str(pk.item(imspec, 2));
     if (tag.empty() && !name.empty()) tag = name[0];
-    if (tag.empty()) return;
+    if (tag.empty() || (tag == "text" && !slots_.count("text"))) return;
     if (tag == lastSceneTag_) {
         bg_ = colorImage("#000000");
         line("setvar __bg = \"" + bg_ + "\"");
@@ -2218,6 +2457,24 @@ void Converter::whileStmt(Pickle& pk, int node) {
     forgetView();
 }
 
+// target = one of values, at random.
+bool Converter::randomPick(const std::string& target, const std::vector<std::string>& values, const char* cmd) {
+    std::string v = varName(target), r = strf("__r%d", ++counter_);
+    line(strf("random %s 1 %d", r.c_str(), (int)values.size()));
+    for (size_t j = 0; j < values.size(); j++) {
+        std::string x = values[j];
+        if (x.find('"') != std::string::npos) return false;
+        line(strf("if %s == %d", r.c_str(), (int)j + 1));
+        line(strf("%s %s = \"%s\"", cmd, v.c_str(), x.c_str()));
+        line("fi");
+    }
+    std::vector<std::string>& vv = varValues_[target];
+    vv.clear();
+    for (auto& x : values)
+        if (std::find(vv.begin(), vv.end(), x) == vv.end()) vv.push_back(x);
+    return true;
+}
+
 bool Converter::assignment(const std::string& l) {
     auto t = lex(l);
     if (t.size() < 3 || t[0].t != Tok::NAME) return false;
@@ -2235,6 +2492,20 @@ bool Converter::assignment(const std::string& l) {
         line(strf("%s %s = _return", cmd, v.c_str()));
         return true;
     }
+    if (op == "=" && rhs.size() == 3 && rhs[0].t == Tok::NAME && rhs[1].s == "(" && rhs[2].s == ")" &&
+        randomFuncs_.count(rhs[0].s))
+        return randomPick(t[0].s, randomFuncs_[rhs[0].s], cmd);
+    if (op == "=" && rhs.size() >= 4 && (rhs[0].s == "random.choice" || rhs[0].s == "renpy.random.choice") &&
+        rhs[2].s == "[") {
+        std::vector<std::string> vals;
+        for (size_t j = 3; j < rhs.size() && rhs[j].s != "]"; j++) {
+            if (rhs[j].t == Tok::STR) vals.push_back(rhs[j].s);
+            else if (rhs[j].s != ",") return false;
+        }
+        if (!vals.empty()) return randomPick(t[0].s, vals, cmd);
+    }
+    if (op == "=" && rhs.size() == 1 && rhs[0].t == Tok::NAME && varValues_.count(rhs[0].s))
+        varValues_[t[0].s] = varValues_[rhs[0].s];
     // name = renpy.input(...): no keyboard in VNDS scripts, use the default
     if (op == "=" && !rhs.empty() && rhs[0].s == "renpy.input") {
         std::string def = "Player";
@@ -2299,6 +2570,10 @@ bool Converter::pythonLine(const std::string& l) {
     if (f == "pass" || f == "import" || f == "from" || f == "global" || f == "nonlocal") return true;
     if (ignorablePython(f)) return true;
     if (t.size() >= 2 && t[1].s == "=" && ignorablePython(f)) return true;
+    if (f == "renpy.movie_cutscene") {
+        unsupported("video (skipped)", l);
+        return true;
+    }
     if (t.size() >= 3 && f == "renpy.pause" && t[1].s == "(") {
         flushVisuals(0);
         if (t[2].t == Tok::NUM) line(strf("delay %d", (int)lround(atof(t[2].s.c_str()) * 60)));
@@ -2654,7 +2929,7 @@ bool Converter::run(const std::string& gamePathIn, const std::string& outDir) {
         while (scrNames.count(scr + ".scr")) scr += "_";
         L.scr = scr + ".scr";
         srcFile_ = f->path;
-        for (int n : pk->seq(stmts)) collectDefs(*pk, n);
+        collectDefsDeep(*pk, stmts, 0);
         for (size_t v = 0; v < pk->size() && !seenUsed_; v++)
             if (pk->at((int)v).kind == py::STR && pk->at((int)v).s.find("seen_label(") != std::string::npos) seenUsed_ = true;
         if (!collectLabels(*pk, stmts, L.scr)) continue;  // definitions only (options, gui, screens)

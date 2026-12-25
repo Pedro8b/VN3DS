@@ -387,7 +387,15 @@ private:
                 for (const char* k : stops)
                     if (sc.kw(k)) stop = true;
                 sc.p = save;
-                if (stop || sc.atColonEnd() || !sc.imageWord(w)) break;
+                if (stop || sc.atColonEnd()) break;
+                if (!sc.imageWord(w)) {
+                    // show text "Hello": a string component, kept quoted as in a compiled script
+                    std::string lit;
+                    sc.ws();
+                    size_t at0 = sc.p;
+                    if (name.empty() || !sc.str(lit)) break;
+                    w = sc.s.substr(at0, sc.p - at0);
+                }
                 name.push_back(pk_.mkStr(w));
             }
         }

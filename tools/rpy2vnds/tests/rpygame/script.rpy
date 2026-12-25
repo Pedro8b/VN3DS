@@ -77,8 +77,13 @@ label start:
     if _return == "home":
         "Home, score [score]."
     hide eileen
-    "The end."
-    return
+    jump qte_part
+
+init python:
+    import random
+    def PickKey():
+        keys = ["A"]
+        return keys[random.randint(0, len(keys)-1)]
 
 label .check:
     "Checking [score]."
@@ -87,3 +92,22 @@ label .check:
 label bad_end:
     "Bad end."
     return
+
+label qte_part:
+    show text "Chapter two" with dissolve
+    hide text
+    $ pick = PickKey()
+    call screen qte
+    label qte_miss:
+        "Missed."
+    label qte_hit:
+        "Hit [pick]."
+    # a quick time event screen written inside a label
+    screen qte:
+        add "[pick].png"
+        $ k = "K_" + pick.lower()
+        key k action Jump("qte_hit")
+        timer 2 action Jump("qte_miss")
+    "The end."
+    return
+

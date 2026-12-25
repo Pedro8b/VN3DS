@@ -9,4 +9,6 @@ b=7 yes Kim
 d=1 ok=1
 Moved.
 Home, score 1.
+Chapter two
+Hit A.
 The end.

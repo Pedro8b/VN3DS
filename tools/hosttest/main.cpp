@@ -218,7 +218,18 @@ int main(int argc, char** argv) {
             if (st == Engine::WAIT_INPUT) eng.advance();
             else if (st == Engine::WAIT_DELAY) eng.cancelDelay();
             else if (st == Engine::WAIT_FX) { fx++; eng.resume(); }
-            else if (st == Engine::WAIT_CHOICE) eng.choose((choiceRound++) % 2);
+            else if (st == Engine::WAIT_CHOICE) {
+                // HT_CHOICES="1,0,2": 0-based picks in order, then alternate 0/1; HT_TEXT prints them
+                int pick = choiceRound % 2;
+                if (const char* hc = getenv("HT_CHOICES")) {
+                    const char* p = hc;
+                    for (int n = 0; p && n < choiceRound; n++) { p = strchr(p, ','); if (p) p++; }
+                    if (p && *p) pick = atoi(p);
+                }
+                choiceRound++;
+                if (getenv("HT_TEXT")) printf("CHOICE[%d]\n", pick);
+                eng.choose(pick);
+            }
         }
         // save/load round trip
         SaveState s = eng.save();
