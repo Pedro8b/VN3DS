@@ -1,0 +1,14 @@
+loop 1
+loop 2
+loop 3
+in sub
+in other 100% $5
+sub again
+Eileen: back from sub, Ann has 2 points
+two
+Pick
+in sub
+in other 100% $5
+sub again
+A done
+after menu

@@ -45,8 +45,8 @@ bool Texture::create(const vn::Image& im) {
     sub_.top = 1.0f;
     sub_.right = im.w / (float)tw;
     sub_.bottom = 1.0f - im.h / (float)th;
-    w_ = im.w;
-    h_ = im.h;
+    w_ = pw_ = im.w;
+    h_ = ph_ = im.h;
     valid_ = true;
     return true;
 }
@@ -55,8 +55,8 @@ void drawImage(const Texture& t, float x, float y, float alpha, float w, float h
     if (!t.valid() || alpha <= 0.0f) return;
     C2D_ImageTint tint;
     C2D_AlphaImageTint(&tint, alpha > 1.0f ? 1.0f : alpha);
-    float sx = w < 0 ? 1.0f : w / t.width();
-    float sy = h < 0 ? 1.0f : h / t.height();
+    float sx = (w < 0 ? t.width() : w) / (float)t.pixelWidth();
+    float sy = (h < 0 ? t.height() : h) / (float)t.pixelHeight();
     C2D_DrawImageAt(t.image(), x, y, 0.5f, &tint, sx, sy);
 }
 
@@ -65,8 +65,8 @@ void drawImageTint(const Texture& t, float x, float y, float alpha, float w, flo
     u32 a = (u32)((alpha > 1.0f ? 1.0f : alpha) * 255.0f);
     C2D_ImageTint tint;
     C2D_PlainImageTint(&tint, (color & 0x00FFFFFF) | (a << 24), blend);
-    float sx = w < 0 ? 1.0f : w / t.width();
-    float sy = h < 0 ? 1.0f : h / t.height();
+    float sx = (w < 0 ? t.width() : w) / (float)t.pixelWidth();
+    float sy = (h < 0 ? t.height() : h) / (float)t.pixelHeight();
     C2D_DrawImageAt(t.image(), x, y, 0.5f, &tint, sx, sy);
 }
 

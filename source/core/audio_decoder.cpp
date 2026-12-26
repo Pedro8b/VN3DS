@@ -1,5 +1,6 @@
 #include "audio_decoder.h"
 
+#include <opusfile.h>
 #include <tremor/ivorbisfile.h>
 
 #include <algorithm>
@@ -155,6 +156,46 @@ private:
     std::unique_ptr<Stream> s_;
     OggVorbis_File vf_;
     bool ok_ = false;
+};
+
+// ---------------------------------------------------------------------------
+// Ogg Opus (opusfile). Always decoded to 48 kHz stereo.
+
+static int opRead(void* s, unsigned char* p, int n) { return (int)((Stream*)s)->read(p, (size_t)n); }
+static int opSeek(void* s, opus_int64 off, int whence) { return ((Stream*)s)->seek(off, whence) ? 0 : -1; }
+static opus_int64 opTell(void* s) { return ((Stream*)s)->tell(); }
+
+class OpusDecoder : public AudioDecoder {
+public:
+    explicit OpusDecoder(std::unique_ptr<Stream> s) : s_(std::move(s)) {}
+    ~OpusDecoder() override {
+        if (of_) op_free(of_);
+    }
+    bool init() {
+        OpusFileCallbacks cb = {opRead, opSeek, opTell, nullptr};
+        int err = 0;
+        of_ = op_open_callbacks(s_.get(), &cb, nullptr, 0, &err);
+        if (!of_) return false;
+        channels_ = 2;
+        rate_ = 48000;
+        format_ = "opus";
+        return true;
+    }
+    int read(int16_t* out, int frames) override {
+        int got = 0;
+        while (got < frames) {
+            int r = op_read_stereo(of_, out + got * 2, (frames - got) * 2);
+            if (r == OP_HOLE) continue;
+            if (r <= 0) break;
+            got += r;
+        }
+        return got;
+    }
+    bool rewind() override { return op_pcm_seek(of_, 0) == 0; }
+
+private:
+    std::unique_ptr<Stream> s_;
+    OggOpusFile* of_ = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -561,10 +602,7 @@ std::unique_ptr<AudioDecoder> openAudio(std::unique_ptr<Stream> s, const std::st
         bool opus = false;
         for (size_t i = 0; i + 8 <= n; i++)
             if (memcmp(h + i, "OpusHead", 8) == 0) opus = true;
-        if (opus) {
-            logf(LOG_WARN, "opus audio is not supported yet: %s", nameHint.c_str());
-            return nullptr;
-        }
+        if (opus) return tryInit<OpusDecoder>(std::move(s));
         return tryInit<VorbisDecoder>(std::move(s));
     }
     if (n >= 4 && (memcmp(h, "RIFF", 4) == 0 || memcmp(h, "RIFX", 4) == 0 || memcmp(h, "RF64", 4) == 0 ||

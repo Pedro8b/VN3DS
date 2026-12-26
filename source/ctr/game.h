@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "../core/script.h"
+#include "../core/video.h"
 #include "../core/vfs.h"
 #include "ui.h"
 
@@ -27,6 +28,8 @@ public:
     bool flushGraphics(bool instant) override;
     void playSound(const std::string& path, int repeats) override;
     void playMusic(const std::string& path) override;
+    void setTextBeep(const std::vector<std::string>& paths) override;
+    bool playVideo(const std::string& name) override;
     void appendText(const std::string& text) override;
     void clearText(bool full) override;
     void showChoice(const std::vector<std::string>& options) override;
@@ -159,6 +162,47 @@ private:
     float revealChars_ = 0;
     size_t revealTotal_ = 0;
     bool revealActive_ = false;
+    // video ("video name"): MPEG-1 frames, a slideshow, or sound only, full screen
+    std::unique_ptr<vn::VideoDecoder> vid_;
+    std::vector<vn::Still> stills_;
+    int stillIdx_ = -1;
+    gfx::TexPtr stillTex_;
+    bool videoOn_ = false, videoAudio_ = false, vidEnded_ = false, vidTexOk_ = false;
+    bool musicPausedForVideo_ = false;
+    u64 videoStart_ = 0, vidEndAt_ = 0;
+    double vidLastTime_ = -1;
+    struct VidStats {
+        int frames = 0, shown = 0, dropped = 0, skipped = 0;
+        double decodeMs = 0, decodeMax = 0, convertMs = 0;
+    } vidStats_;
+    enum { VSLOTS = 4 };
+    enum { VS_FREE, VS_BUSY, VS_READY, VS_SHOWN, VS_RETIRED };
+    C3D_Tex vidTex_[VSLOTS];
+    int vidState_[VSLOTS] = {0};
+    double vidTime_[VSLOTS] = {0};
+    LightLock vidLock_;
+    struct VidWorker {
+        Game* game;
+        vn::VideoDecoder* dec;
+        int index;
+    } vidWorker_[2];
+    std::unique_ptr<vn::VideoDecoder> vid2_;  // second decoder (I-frame streams), other core
+    Thread vidThread_[2] = {nullptr, nullptr};
+    volatile bool vidRun_ = false, vidRun2_ = false, vidDecoderDone_ = false;
+    volatile int vidIntra_ = 0;  // 0 unknown, 1 all I-frames, -1 not
+    int vidClaim_ = 0, vidWorkersLeft_ = 0;
+    bool vidThreadCore1_ = false;
+    double vidStep_ = 1.0 / 24;
+    static void videoThreadMain(void* arg);
+    void startVideoThread();
+    void stopVideoThread();
+    Tex3DS_SubTexture vidSub_;
+    int vidCur_ = -1;
+    void updateVideo(const ui::Input& in);
+    void stopVideo();
+    void drawVideo();
+    std::vector<std::string> textBeeps_;  // "beep" command: looped while text is typed
+    int beepPara_ = -1;                   // paragraph whose beep is playing, -1 = none
     int fontSizeUsed_ = 0;
 
     // choice

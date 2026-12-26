@@ -6,6 +6,9 @@
 #include "../core/vfs.h"
 #include "ui.h"
 
+// layout of a Ren'Py game folder that still has to be imported
+static const char* const RENPY_LAYOUT = "Ren'Py: A to convert";
+
 class Library {
 public:
     explicit Library(ui::App& app) : app_(app) {}

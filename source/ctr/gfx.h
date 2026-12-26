@@ -21,15 +21,20 @@ public:
 
     bool create(const vn::Image& im);  // image must be <= 1024x1024
     bool valid() const { return valid_; }
+    // Size it is drawn at: the picture size, unless setDisplaySize() changed it (pictures
+    // above 1024 pixels are stored smaller and drawn stretched).
     int width() const { return w_; }
     int height() const { return h_; }
+    int pixelWidth() const { return pw_; }
+    int pixelHeight() const { return ph_; }
+    void setDisplaySize(int w, int h) { w_ = w, h_ = h; }
     C2D_Image image() const { return C2D_Image{const_cast<C3D_Tex*>(&tex_), &sub_}; }
     size_t bytes() const { return valid_ ? tex_.size : 0; }
 
 private:
     C3D_Tex tex_;
     Tex3DS_SubTexture sub_;
-    int w_ = 0, h_ = 0;
+    int w_ = 0, h_ = 0, pw_ = 0, ph_ = 0;
     bool valid_ = false;
 };
 using TexPtr = std::shared_ptr<Texture>;

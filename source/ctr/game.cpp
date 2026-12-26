@@ -24,6 +24,7 @@ static const u32 TEXT_OLD = C2D_Color32(185, 188, 205, 255);
 enum MenuId { M_RETURN, M_SAVE, M_LOAD, M_CHAPTERS, M_AUTO, M_SKIP, M_SETTINGS, M_RESTART, M_EXIT };
 
 Game::~Game() {
+    stopVideo();
     if (eng_ && !ended_ && g_config.autoSave) doSave(AUTO_SLOT, true);
     audio::stopAll();
     app_.font.setPrimary({});
@@ -151,15 +152,21 @@ gfx::TexPtr Game::loadTexture(vn::ResCat cat, const std::string& path, bool isBg
                 tw = (int)std::floor(img.w * spriteKX_ + 0.5f);
                 th = (int)std::floor(img.h * spriteKY_ + 0.5f);
             }
-            tw = std::max(1, std::min(1024, tw));
-            th = std::max(1, std::min(1024, th));
-            vn::Image scaled = vn::scaleImage(img, tw, th);
+            tw = std::max(1, tw);
+            th = std::max(1, th);
+            // textures are at most 1024x1024: store a taller / wider picture smaller (same
+            // aspect) and draw it stretched to its real size
+            float fit = std::min(1.0f, 1024.0f / std::max(tw, th));
+            int pw = std::max(1, (int)(tw * fit)), ph = std::max(1, (int)(th * fit));
+            vn::Image scaled = vn::scaleImage(img, pw, ph);
             img.rgba.clear();
             img.rgba.shrink_to_fit();
             tex = std::make_shared<gfx::Texture>();
             if (!tex->create(scaled)) {
-                vn::logf(vn::LOG_ERROR, "texture alloc failed for %s (%dx%d)", path.c_str(), tw, th);
+                vn::logf(vn::LOG_ERROR, "texture alloc failed for %s (%dx%d)", path.c_str(), pw, ph);
                 tex.reset();
+            } else {
+                tex->setDisplaySize(tw, th);
             }
         } else {
             vn::logf(vn::LOG_WARN, "cannot decode image %s (%s)", path.c_str(), resolved.c_str());
@@ -366,6 +373,313 @@ void Game::playSound(const std::string& path, int repeats) {
     auto s = novel_.openRes(vn::RES_SOUND, path);
     if (!s) return;
     audio::play(audio::SOUND, std::move(s), path, repeats < 0 ? -1 : std::max(1, repeats));
+}
+
+void Game::setTextBeep(const std::vector<std::string>& paths) { textBeeps_ = paths; }
+
+// ---------------------------------------------------------------------------
+// Video
+
+static const int VIDEO_SLOT = 6;  // a Higurashi effect channel, unused by VNDS scripts
+
+bool Game::playVideo(const std::string& name) {
+    stopVideo();
+    std::string base = "video/" + name;
+    videoAudio_ = false;
+    for (const char* e : {".wav", ".opus", ".ogg", ".mp3", ".flac"}) {
+        if (auto s = novel_.openRoot(base + e)) {
+            // read the whole sound first (a few MB for a short clip) so the audio thread never
+            // waits on the SD card while the video is read from it
+            if (s->size() > 0 && s->size() < 24 * 1024 * 1024 && !s->data()) {
+                std::vector<uint8_t> all;
+                if (s->readAll(all)) s.reset(new vn::MemStream(std::move(all)));
+            }
+            audio::play(VIDEO_SLOT, std::move(s), base + e, 1);
+            videoAudio_ = true;
+            break;
+        }
+    }
+    if (auto s = novel_.openRoot(base + ".m1v")) {
+        vid2_.reset(new vn::VideoDecoder());
+        if (!vid2_->open(novel_.openRoot(base + ".m1v"))) vid2_.reset();
+        vid_.reset(new vn::VideoDecoder());
+        if (!vid_->open(std::move(s)) || vid_->width() > 1024 || vid_->height() > 1024) {
+            vid_.reset();
+        } else {
+            u16 tw = gfx::nextPow2((u16)vid_->width()), th = gfx::nextPow2((u16)vid_->height());
+            int made = 0;
+            while (made < VSLOTS && C3D_TexInit(&vidTex_[made], tw, th, GPU_RGB565)) made++;
+            vidTexOk_ = made == VSLOTS;
+            if (!vidTexOk_) {
+                for (int i = 0; i < made; i++) C3D_TexDelete(&vidTex_[i]);
+                vid_.reset();
+            } else {
+                for (auto& t : vidTex_) {
+                    memset(t.data, 0, t.size);
+                    C3D_TexSetFilter(&t, GPU_LINEAR, GPU_LINEAR);
+                    C3D_TexSetWrap(&t, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+                }
+                vidSub_.width = (u16)vid_->width();
+                vidSub_.height = (u16)vid_->height();
+                vidSub_.left = 0.0f;
+                vidSub_.top = 1.0f;
+                vidSub_.right = vid_->width() / (float)tw;
+                vidSub_.bottom = 1.0f - vid_->height() / (float)th;
+            }
+        }
+    } else if (auto s = novel_.openRoot(base + ".stills")) {
+        std::vector<uint8_t> b;
+        s->readAll(b);
+        stills_ = vn::parseStills(std::string(b.begin(), b.end()));
+    }
+    if (!vid_ && stills_.empty() && !videoAudio_) return false;
+    // like Ren'Py's movie_cutscene: the music is silent while the movie plays, then resumes
+    musicPausedForVideo_ = !wantMusic_.empty() && audio::isPlaying(audio::MUSIC);
+    if (musicPausedForVideo_) audio::stop(audio::MUSIC);
+    finishReveal();
+    vidEnded_ = false;
+    vidEndAt_ = 0;
+    vidLastTime_ = -1;
+    vidCur_ = -1;
+    stillIdx_ = -1;
+    videoStart_ = osGetTime();
+    videoOn_ = true;
+    if (vid_) startVideoThread();
+    return true;
+}
+
+// The MPEG decoder runs on its own thread, on the system core when it can get it (the
+// Old 3DS app core alone is too slow for 24 fps plus drawing; the sound then stutters
+// too). It fills free texture slots; the main thread shows the newest one that is due.
+void Game::videoThreadMain(void* arg) {
+    VidWorker& w = *(VidWorker*)arg;
+    Game& g = *w.game;
+    vn::VideoDecoder& dec = *w.dec;
+    double step = g.vidStep_, fps = 1.0 / step, lastShown = 0;
+    if (w.index == 1) {
+        // the second decoder joins once the first has seen that the stream is all I-frames
+        // (then any frame can be decoded on its own)
+        while (g.vidRun_ && g.vidIntra_ == 0) svcSleepThread(5 * 1000 * 1000);
+        if (g.vidIntra_ != 1) g.vidRun2_ = false;
+        else dec.assumeIntra();
+    }
+    while (g.vidRun_ && (w.index == 0 || g.vidRun2_)) {
+        int slot = -1;
+        LightLock_Lock(&g.vidLock_);
+        for (int i = 0; i < VSLOTS; i++)
+            if (g.vidState_[i] == VS_FREE) {
+                slot = i;
+                g.vidState_[i] = VS_BUSY;
+                break;
+            }
+        // claim the next frame nobody decodes yet, or the one due now when behind
+        int want = -1;
+        if (slot >= 0 && dec.canSkip()) {
+            int due = (int)((osGetTime() - g.videoStart_) / 1000.0 * fps);
+            want = std::max(g.vidClaim_, due);
+            g.vidClaim_ = want + 1;
+        }
+        LightLock_Unlock(&g.vidLock_);
+        if (slot < 0) {
+            svcSleepThread(2 * 1000 * 1000);
+            continue;
+        }
+        int skipped = 0;
+        if (want >= 0)
+            while (dec.nextIndex() < want && dec.skip()) skipped++;
+        u64 t0 = svcGetSystemTick();
+        bool ok = dec.next();
+        double ms = (svcGetSystemTick() - t0) / (double)CPU_TICKS_PER_MSEC;
+        if (!ok) {
+            LightLock_Lock(&g.vidLock_);
+            g.vidState_[slot] = VS_FREE;
+            LightLock_Unlock(&g.vidLock_);
+            break;
+        }
+        if (w.index == 0 && g.vidIntra_ == 0 && dec.canSkip()) g.vidIntra_ = 1;
+        if (w.index == 0 && g.vidIntra_ == 0 && dec.decodedCount() >= 2) g.vidIntra_ = -1;
+        double ft = dec.frameTime();
+        double now = (osGetTime() - g.videoStart_) / 1000.0;
+        // too late to be shown: skip the colour conversion, unless nothing was shown for a
+        // while (a slow decoder must still show some frames)
+        bool drop = ft + 2 * step < now && now - lastShown < 0.25;
+        double cms = 0;
+        if (!drop) {
+            t0 = svcGetSystemTick();
+            dec.toRgb565Tiled((u16*)g.vidTex_[slot].data, g.vidTex_[slot].width);
+            cms = (svcGetSystemTick() - t0) / (double)CPU_TICKS_PER_MSEC;
+            lastShown = now;
+        }
+        LightLock_Lock(&g.vidLock_);
+        if (want < 0) g.vidClaim_ = std::max(g.vidClaim_, dec.nextIndex());
+        g.vidStats_.frames++;
+        g.vidStats_.skipped += skipped;
+        g.vidStats_.decodeMs += ms;
+        g.vidStats_.decodeMax = std::max(g.vidStats_.decodeMax, ms);
+        g.vidStats_.convertMs += cms;
+        if (drop) {
+            g.vidStats_.dropped++;
+            g.vidState_[slot] = VS_FREE;
+        } else {
+            g.vidTime_[slot] = ft;
+            g.vidState_[slot] = VS_READY;
+        }
+        LightLock_Unlock(&g.vidLock_);
+    }
+    LightLock_Lock(&g.vidLock_);
+    if (--g.vidWorkersLeft_ <= 0) g.vidDecoderDone_ = true;
+    LightLock_Unlock(&g.vidLock_);
+}
+
+void Game::startVideoThread() {
+    LightLock_Init(&vidLock_);
+    for (int i = 0; i < VSLOTS; i++) vidState_[i] = VS_FREE;
+    vidStep_ = vid_->fps() > 0 ? 1.0 / vid_->fps() : 1.0 / 24;
+    vidDecoderDone_ = false;
+    vidClaim_ = 0;
+    vidIntra_ = 0;
+    vidRun_ = vidRun2_ = true;
+    Result lr = APT_SetAppCpuTimeLimit(80);
+    if (R_FAILED(lr)) vn::logf(vn::LOG_WARN, "video: core 1 time limit not raised (%08lx)", (unsigned long)lr);
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    // decoder 0 on the system core, decoder 1 (a second reader of the same file) on the
+    // app core under the main thread, which mostly waits for the screen
+    vidWorker_[0] = {this, vid_.get(), 0};
+    vidWorker_[1] = {this, vid2_.get(), 1};
+    vidWorkersLeft_ = 0;
+    vidThread_[0] = threadCreate(videoThreadMain, &vidWorker_[0], 64 * 1024, prio + 1, 1, false);
+    vidThreadCore1_ = vidThread_[0] != nullptr;
+    if (!vidThread_[0]) vidThread_[0] = threadCreate(videoThreadMain, &vidWorker_[0], 64 * 1024, prio + 1, -2, false);
+    if (vidThread_[0]) vidWorkersLeft_++;
+    vidThread_[1] = nullptr;
+    if (vidThread_[0] && vid2_) {
+        vidThread_[1] = threadCreate(videoThreadMain, &vidWorker_[1], 64 * 1024, prio + 1, 0, false);
+        if (vidThread_[1]) vidWorkersLeft_++;
+    }
+    if (!vidThread_[0]) {
+        vn::logf(vn::LOG_ERROR, "video: cannot start the decoder thread");
+        vidRun_ = false;
+        vidDecoderDone_ = true;
+    }
+}
+
+void Game::stopVideoThread() {
+    vidRun_ = false;
+    bool any = false;
+    for (auto& t : vidThread_)
+        if (t) {
+            threadJoin(t, U64_MAX);
+            threadFree(t);
+            t = nullptr;
+            any = true;
+        }
+    if (any) APT_SetAppCpuTimeLimit(30);
+}
+
+void Game::stopVideo() {
+    if (!videoOn_ && !vid_ && !vidTexOk_) return;
+    audio::stop(VIDEO_SLOT);
+    stopVideoThread();
+    vid_.reset();
+    vid2_.reset();
+    if (vidTexOk_) {
+        for (auto& t : vidTex_) gfx::deferFree(t);
+        vidTexOk_ = false;
+    }
+    stills_.clear();
+    stillTex_.reset();
+    bool was = videoOn_;
+    videoOn_ = false;
+    if (was && vidStats_.frames > 0)
+        vn::logf(vn::LOG_INFO,
+                 "video: %d frames decoded, %d skipped, %d dropped, %d shown in %.1f s, decode avg %.1f ms max %.1f ms, "
+                 "convert avg %.1f ms, audio underruns %d, audio thread on %s, decoder on %s",
+                 vidStats_.frames, vidStats_.skipped, vidStats_.dropped, vidStats_.shown, (osGetTime() - videoStart_) / 1000.0,
+                 vidStats_.decodeMs / vidStats_.frames, vidStats_.decodeMax,
+                 vidStats_.frames > vidStats_.dropped ? vidStats_.convertMs / (vidStats_.frames - vidStats_.dropped) : 0.0,
+                 audio::underruns(VIDEO_SLOT), audio::onSysCore() ? "core 1" : "app core",
+                 vidThreadCore1_ ? "core 1" : "app core");
+    if (was && vidStats_.frames > 0) vn::logf(vn::LOG_INFO, "video: second decoder %s", vidIntra_ == 1 ? "used" : "not used");
+    vidStats_ = VidStats();
+    if (musicPausedForVideo_) {
+        musicPausedForVideo_ = false;
+        musicDirty_ = true;  // restarts wantMusic_ (not playing any more)
+    }
+    if (was && eng_ && eng_->state() == vn::Engine::WAIT_FX) eng_->resume();
+}
+
+void Game::updateVideo(const ui::Input& in) {
+    u64 now = osGetTime();
+    // the press that advanced to the video (often in this very frame) must not skip it
+    bool armed = now - videoStart_ > 400;
+    // R skips with a new press only: holding R (skipping text) lets the video play
+    if (armed && ((in.down & (KEY_A | KEY_B | KEY_START | KEY_X | KEY_R)) || in.tapped)) {
+        stopVideo();
+        return;
+    }
+    double t = (now - videoStart_) / 1000.0;
+    bool audioOn = videoAudio_ && audio::isPlaying(VIDEO_SLOT);
+    if (vid_) {
+        int pick = -1;
+        bool anyReady = false;
+        LightLock_Lock(&vidLock_);
+        for (int i = 0; i < VSLOTS; i++)
+            if (vidState_[i] == VS_RETIRED) vidState_[i] = VS_FREE;  // its last frame has been drawn
+        for (int i = 0; i < VSLOTS; i++) {
+            if (vidState_[i] != VS_READY) continue;
+            anyReady = true;
+            if (vidTime_[i] <= t + 0.01 && (pick < 0 || vidTime_[i] > vidTime_[pick])) pick = i;
+        }
+        if (pick >= 0) {
+            for (int i = 0; i < VSLOTS; i++)  // older frames that were never shown
+                if (vidState_[i] == VS_READY && vidTime_[i] < vidTime_[pick]) vidState_[i] = VS_FREE;
+            if (vidCur_ >= 0) vidState_[vidCur_] = VS_RETIRED;
+            vidState_[pick] = VS_SHOWN;
+            vidCur_ = pick;
+            vidStats_.shown++;
+        }
+        LightLock_Unlock(&vidLock_);
+        if (pick >= 0) C3D_TexFlush(&vidTex_[pick]);
+        if (vidDecoderDone_ && !anyReady) vidEnded_ = true;
+        if (vidEnded_) {
+            if (!vidEndAt_) vidEndAt_ = now;
+            if (!audioOn || now - vidEndAt_ > 1000) stopVideo();
+        }
+    } else if (!stills_.empty()) {
+        int idx = 0;
+        for (size_t i = 0; i < stills_.size(); i++)
+            if (stills_[i].ms <= t * 1000) idx = (int)i;
+        if (idx != stillIdx_) {
+            stillIdx_ = idx;
+            vn::Image im;
+            auto s = novel_.openRoot("video/" + stills_[idx].file);
+            if (s && vn::decodeImage(*s, im) && im.w <= 1024 && im.h <= 1024) {
+                auto tex = std::make_shared<gfx::Texture>();
+                if (tex->create(im)) stillTex_ = tex;
+            }
+        }
+        bool over = videoAudio_ ? !audioOn : t * 1000 > stills_.back().ms + 3000;
+        if (over) stopVideo();
+    } else if (!audioOn) {
+        stopVideo();  // sound only
+    }
+}
+
+void Game::drawVideo() {
+    gfx::drawRect(0, 0, gfx::TOP_W, gfx::TOP_H, C2D_Color32(0, 0, 0, 255));
+    if (vid_ && vidCur_ >= 0) {
+        float w = vidSub_.width, h = vidSub_.height;
+        float sc = std::min(gfx::TOP_W / w, gfx::TOP_H / h);
+        C2D_Image img{&vidTex_[vidCur_], &vidSub_};
+        C2D_DrawImageAt(img, std::floor((gfx::TOP_W - w * sc) / 2), std::floor((gfx::TOP_H - h * sc) / 2), 0.5f,
+                        nullptr, sc, sc);
+    } else if (stillTex_ && stillTex_->valid()) {
+        float w = stillTex_->width(), h = stillTex_->height();
+        float sc = std::min(gfx::TOP_W / w, gfx::TOP_H / h);
+        gfx::drawImage(*stillTex_, std::floor((gfx::TOP_W - w * sc) / 2), std::floor((gfx::TOP_H - h * sc) / 2), 1.0f,
+                       w * sc, h * sc);
+    }
 }
 
 void Game::playMusic(const std::string& path) {
@@ -691,6 +1005,7 @@ void Game::runScript(bool fast) {
             } else if (st == Engine::WAIT_DELAY) {
                 eng_->cancelDelay();
             } else if (st == Engine::WAIT_FX) {
+                if (videoOn_) break;  // a video plays even while skipping
                 eng_->resume();
             } else if (st != Engine::RUNNING) {
                 break;
@@ -824,6 +1139,18 @@ void Game::updateGame(const ui::Input& in) {
     if (revealActive_ && fadeLeft_ == 0) {
         revealChars_ += REVEAL_SPEED[g_config.textSpeed];
         if (revealChars_ >= revealTotal_) revealActive_ = false;
+    }
+    // voice beeps play while the line is being typed (slot 7: a Higurashi effect channel)
+    const int BEEP_SLOT = audio::NUM_SLOTS - 1;
+    bool wantBeep = revealActive_ && fadeLeft_ == 0 && !textBeeps_.empty();
+    if (beepPara_ >= 0 && (!wantBeep || beepPara_ != paraSerial_)) {
+        audio::stop(BEEP_SLOT);
+        beepPara_ = -1;
+    }
+    if (wantBeep && beepPara_ < 0) {
+        const std::string& p = textBeeps_[rand() % textBeeps_.size()];
+        if (auto s = novel_.openRes(vn::RES_SOUND, p)) audio::play(BEEP_SLOT, std::move(s), p, -1);
+        beepPara_ = paraSerial_;
     }
 }
 
@@ -1036,7 +1363,9 @@ void Game::update(const ui::Input& in) {
     } else {
         shakeX_ = shakeY_ = 0;
     }
-    if (overlay_ != NONE) {
+    if (videoOn_) {
+        updateVideo(in);
+    } else if (overlay_ != NONE) {
         updateOverlay(in);
         // fades keep running behind menus
         if (fadeLeft_ > 0 && --fadeLeft_ == 0) prev_ = Scene();
@@ -1266,6 +1595,10 @@ static void drawTag(ui::App& app, const std::string& s, float w) {
 }
 
 void Game::drawTop(float eye) {
+    if (videoOn_) {
+        drawVideo();
+        return;
+    }
     gfx::drawRect(0, 0, gfx::TOP_W, gfx::TOP_H, C2D_Color32(0, 0, 0, 255));
     if ((overlay_ == SAVE || overlay_ == LOAD) && slotSel_ < (int)slots_.size()) {
         drawPreview(eye, picOnTop() ? 0.0f : std::floor((gfx::TOP_W - picW_) / 2));
@@ -1290,6 +1623,13 @@ void Game::drawTop(float eye) {
 
 void Game::drawBottom() {
     gfx::drawRect(0, 0, gfx::BOT_W, gfx::BOT_H, ui::BG);
+    if (videoOn_) {
+        app_.font.setSize(13);
+        const std::string hint = "A / R / touch: skip video";
+        app_.font.draw(hint, std::floor((gfx::BOT_W - app_.font.measure(hint)) / 2), gfx::BOT_H / 2 - 8, ui::TEXT_DIM);
+        app_.font.setSize(fontSizeUsed_);
+        return;
+    }
     app_.font.setSize(fontSizeUsed_);
     if (picOnTop()) {
         drawTextPane(gfx::BOT_W, gfx::BOT_H - STATUS_H, layout_ == 2);

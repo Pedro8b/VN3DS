@@ -2,12 +2,43 @@
 
 #include <algorithm>
 
+#include "../core/renpy_convert.h"
 #include "config.h"
+#include "importer.h"
 
 static const float ROW_H = 44, LIST_Y = 4, LIST_H = gfx::BOT_H - 20;
 
 void Library::refresh() {
     entries_ = vn::Novel::scan(g_config.allNovelDirs());
+    // Ren'Py games that are not converted yet: picking one starts the import. Also one
+    // level deeper, for archives unpacked into a folder of their own
+    // (novels/Some.zip-folder/Some Game/game/...).
+    std::vector<vn::NovelEntry> rp;
+    auto consider = [&](const std::string& path, const std::string& name, int depth, auto& self) -> void {
+        for (auto& e : entries_)
+            if (e.path == path) return;
+        for (auto& e : rp)
+            if (e.path == path) return;
+        if (vn::looksLikeRenpy(path)) {
+            bool done = importer::isImported(path);
+            vn::logf(vn::LOG_INFO, "Ren'Py game: %s%s", path.c_str(), done ? " (already converted)" : "");
+            if (done) return;
+            vn::NovelEntry e;
+            e.path = path;
+            e.title = name;
+            e.layout = RENPY_LAYOUT;
+            rp.push_back(e);
+            return;
+        }
+        if (depth > 0 || vn::Novel::probe(path).title.size()) return;
+        for (auto& n : vn::listDir(path, true, false))
+            if (n != "game") self(vn::joinPath(path, n), n, depth + 1, self);
+    };
+    for (auto& r : g_config.allNovelDirs()) {
+        if (!vn::dirExists(r)) continue;
+        for (auto& n : vn::listDir(r, true, false)) consider(vn::joinPath(r, n), n, 0, consider);
+    }
+    entries_.insert(entries_.end(), rp.begin(), rp.end());
     icons_.clear();
     thumb_.reset();
     thumbFor_ = -1;
@@ -92,6 +123,9 @@ void Library::drawTop() {
     }
     float y = 36 + 154;
     ui::textCentered(app_, ui::ellipsize(app_, e.title, 380), gfx::TOP_W / 2, y, ui::TEXT, 16);
+    if (e.layout == RENPY_LAYOUT)
+        ui::textCentered(app_, "Not converted yet: A converts it once (this can take a while)", gfx::TOP_W / 2, y - 24,
+                         ui::ACCENT, 12);
     ui::textCentered(app_, ui::ellipsize(app_, e.layout + "  ·  " + e.path, 380), gfx::TOP_W / 2, y + 22,
                      ui::TEXT_DIM, 11);
     if (!message_.empty()) {

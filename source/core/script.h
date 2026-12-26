@@ -59,6 +59,12 @@ public:
         else playSound("~", 0);
     }
     virtual bool audioPlaying(int kind, int channel) { return false; }
+    // VN3DS extension "beep a.wav [b.wav ...]": sounds looped while the following lines are
+    // typed out (character voice beeps, from Ren'Py imports). Empty = none.
+    virtual void setTextBeep(const std::vector<std::string>& paths) {}
+    // VN3DS extension "video name": plays video/name.* full screen. Returns true if it
+    // started; the engine then waits (WAIT_FX) until the host calls resume().
+    virtual bool playVideo(const std::string& name) { return false; }
 };
 
 struct SpriteState {
@@ -132,7 +138,7 @@ public:
 private:
     enum Op {
         C_SKIP, C_TEXT, C_BGLOAD, C_SETIMG, C_SOUND, C_MUSIC, C_CHOICE, C_SETVAR, C_GSETVAR, C_IF, C_FI,
-        C_JUMP, C_DELAY, C_RANDOM, C_LABEL, C_GOTO, C_CLEARTEXT, C_ENDSCRIPT
+        C_JUMP, C_DELAY, C_RANDOM, C_LABEL, C_GOTO, C_CLEARTEXT, C_ENDSCRIPT, C_BEEP, C_VIDEO
     };
     struct Cmd {
         Op op = C_SKIP;
