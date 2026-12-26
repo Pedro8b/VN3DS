@@ -18,15 +18,17 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install portlibs
-        run: dkp-pacman -Sy --noconfirm --needed 3ds-libvorbisidec 3ds-libogg 3ds-libopus 3ds-opusfile 3ds-zlib 3ds-liblua51
+        # The image already ships these. pkg.devkitpro.org often answers CI with 403, so only go there if one is missing.
+        run: |
+          pkgs="3ds-libvorbisidec 3ds-libogg 3ds-libopus 3ds-opusfile 3ds-zlib 3ds-liblua51"
+          dkp-pacman -Q $pkgs || dkp-pacman -Sy --noconfirm --needed $pkgs
 
       - name: Install makerom and bannertool
         run: |
-          apt-get update && apt-get install -y --no-install-recommends unzip curl ca-certificates
           mkdir -p /tmp/tools && cd /tmp/tools
-          curl -fsSL -o makerom.zip https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.18.4/makerom-v0.18.4-ubuntu_x86_64.zip
+          curl -fsSL --retry 5 -o makerom.zip https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.18.4/makerom-v0.18.4-ubuntu_x86_64.zip
           unzip -o makerom.zip  # v0.18.4: the newer builds need glibc 2.38, newer than the devkitPro image
-          curl -fsSL -o bannertool.zip https://github.com/diasurgical/bannertool/releases/download/1.2.0/bannertool.zip
+          curl -fsSL --retry 5 -o bannertool.zip https://github.com/diasurgical/bannertool/releases/download/1.2.0/bannertool.zip
           unzip -o bannertool.zip
           install -m755 "$(find . -type f -name makerom | head -1)" /usr/local/bin/makerom
           install -m755 "$(find . -type f -path '*linux-x86_64*' -name bannertool | head -1)" /usr/local/bin/bannertool
