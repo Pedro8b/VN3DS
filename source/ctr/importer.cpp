@@ -147,7 +147,7 @@ int askVideoMode(ui::App& app, size_t count) {
         for (auto& l : {"Full: the videos play as videos (24 fps). Converting", "takes a long time on the console: minutes",
                         "for every few seconds of HD video on an Old 3DS.", "",
                         "Still frames: a few pictures per video, with sound.", "Takes seconds.", "",
-                        "No video: skipped (their sound still plays)."}) {
+                        "No video: skipped, sound included."}) {
             ui::textCentered(app, l, gfx::TOP_W / 2, y, ui::TEXT_DIM, 12);
             y += 16;
         }
