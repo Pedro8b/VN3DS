@@ -2,7 +2,7 @@
 
 <img src="cia/banner.png" alt="VN3DS" width="384">
 
-### A visual novel player for Nintendo 3DS that plays VNDS novels from the DS, PS Vita and Android ports, with no conversion needed.
+### A visual novel player for Nintendo 3DS that plays VNDS novels from the DS, PS Vita and Android ports with no conversion needed, and converts Ren'Py games right on the console.
 
 [![Build](https://github.com/Pedro8b/VN3DS/actions/workflows/build.yml/badge.svg)](https://github.com/Pedro8b/VN3DS/actions/workflows/build.yml)
 [![Release](https://img.shields.io/github/v/release/Pedro8b/VN3DS?color=6d8cff)](https://github.com/Pedro8b/VN3DS/releases/latest)
@@ -19,6 +19,7 @@
 VN3DS is a rewrite of the [VNDS](https://github.com/BASLQC/vnds) idea for the 3DS. It is not a port of the old DS code.
 Drop a novel folder (or a single `.zip`) onto the SD card and press **A**. VN3DS works out how the novel
 is laid out, which formats its files are in and how big its pictures are, and you can start reading.
+Ren'Py games work too: VN3DS converts them once, on the 3DS itself, and then plays the result.
 
 ## ✨ Highlights
 
@@ -31,6 +32,8 @@ is laid out, which formats its files are in and how big its pictures are, and yo
 | 🕶️ **Stereoscopic 3D** | The background sits behind the screen and the characters stand slightly in front of it. Move the 3D slider to turn it on |
 | 📱 **Four screen layouts** | The classic DS split, the same thing swapped, or a standard VN look with a text box over the picture on either screen |
 | 🌸 **Runs Higurashi natively** | Higurashi‑Vita `Scripts/*.txt` run on an embedded Lua 5.1, with chapter and TIPS navigation |
+| 🐍 **Imports Ren'Py games** | Pick an unpacked Ren'Py game in the list and VN3DS turns it into a novel on the SD card. No PC needed. See [Ren'Py games](#-renpy-games) for what carries over |
+| 🎬 **Plays videos** | Cutscenes from Ren'Py games play with sound, as real video or as a slideshow of still frames |
 | 💾 **Keeps your progress** | 30 save slots plus a quick save and an autosave. A novel reopens where you stopped, and saves use the DS VNDS format |
 | ⏩ **Skips line by line** | Holding R scrolls through the lines one at a time and speeds up the longer you hold. The typewriter effect, auto mode and text backlog are all there |
 | 🧹 **Tidies converted scripts** | Ren'Py leftovers such as `\n`, `{i}` tags, quoted lines, `label …:` and speaker variables are cleaned up when the text is shown |
@@ -114,6 +117,36 @@ The decoder is then chosen from the file's first bytes, so a mislabelled `.ogg` 
 
 </details>
 
+## 🐍 Ren'Py games
+
+> [!NOTE]
+> Ren'Py import and video came after version 1.0.0. Until the next release you need a build of the current `main` branch
+> (see [Building](#-building)).
+
+1. Unpack the game and copy its folder (the one that holds `game/`) to `sdmc:/vnds/novels/`. The import does not look inside a `.zip`.
+2. Pick the game in the list. Games that are not converted yet are marked **Ren'Py: A to convert**.
+3. If the game has videos, choose what to do with them (the console can convert WebM; other formats are skipped):
+
+   | Option | Result |
+   |---|---|
+   | **Full video** | the videos play as videos. Converting is slow: minutes for every few seconds of HD video on an Old 3DS |
+   | **Still frames** | a few pictures per video, with sound. Takes seconds |
+   | **No video** | videos are skipped |
+
+4. Wait for it to finish; **B** cancels. The novel is saved as `<name> (VN3DS)` in the novels folder and opens straight away.
+   From then on it is an ordinary novel, so you can delete the original game or pack the converted folder into a `.zip`.
+
+For scale: a short game with about 33 seconds of 1080p video took around 20 minutes with *Full video* on an Old 3DS, and its videos
+then played in sync with the sound at 13–16 fps. Press **A**, **B** or **R**, or tap the screen, to skip a video.
+
+**What carries over:** dialogue, characters, sprites and backgrounds, music, sounds and voice, menus, variables and conditions,
+simple Python, and screens with buttons, which become choices. Character voice beeps work too. Animations become still pictures.
+
+**What doesn't:** complex Python (classes, functions, lists), minigames and inventories, layered images, and Live2D.
+Simple novels convert best. Everything that was skipped or simplified is listed in `renpy_import.txt` inside the converted folder.
+
+You can also convert on a PC, which is much faster for videos: see [`tools/rpy2vnds`](tools/rpy2vnds/README.md).
+
 ## 🖥️ Screen layouts
 
 <p align="center"><img src="docs/layouts.svg" alt="Screen layouts" width="100%"></p>
@@ -125,7 +158,7 @@ box over the picture, the other screen shows the backlog, and **B** hides the bo
 
 | Button | In the library | In a novel |
 |---|---|---|
-| **A** / tap | open novel | next line / pick a choice |
+| **A** / tap | open novel / convert a Ren'Py game | next line / pick a choice |
 | **R** (hold) | | skip, line by line (speeds up the longer you hold) |
 | **Y** | rescan SD card | auto mode on/off |
 | **X** / **START** | exit (START) | menu |
@@ -158,6 +191,7 @@ Restart from the beginning, and Exit to library.
 |---|---|
 | Saves (folder novels) | `<novel>/save/saveNN.sav`, in the VNDS XML format, so DS VNDS can load them |
 | Saves (zip novels) | `sdmc:/3ds/VN3DS/saves/<novel>/` |
+| Converted Ren'Py games | `<name> (VN3DS)/` in the novels folder, with a report in `renpy_import.txt` |
 | Global variables | `global.sav` next to the saves |
 | Settings | `sdmc:/3ds/VN3DS/config.ini` |
 | Log, for bug reports | `sdmc:/3ds/VN3DS/log.txt` |
@@ -167,10 +201,12 @@ Restart from the beginning, and Exit to library.
 - **VNDS `.scr`**: every VNDSx 1.4.9 command (`text` with its `~` `!` `@` prefixes, `bgload` with fades, `setimg`, `sound`, `music`,
   `choice`, `setvar`/`gsetvar`, `if`/`fi` (nested), `jump` to a file and label, `label`/`goto`, `delay`, `random`, `cleartext`, `endscript`),
   `$var` / `{$var}` substitution, and scripts in UTF‑8 (with or without a BOM) or UTF‑16. Unknown commands are skipped and written to the log.
+- **VN3DS additions to `.scr`**: `video name` plays `video/name.m1v` (MPEG‑1) or `video/name.stills` (a slideshow) with the sound file next to it,
+  and `beep a.wav [b.wav …]` loops a voice beep while the following lines are typed out (`beep` alone turns it off).
 - **Higurashi‑Vita**: `OutputLine`, `DrawScene`, `DrawBustshot`, `DrawSprite`, `FadeBustshot`, `DrawFilm`, `ShakeScreen`, `PlayBGM`/`PlaySE`/`PlayVoice`,
   flags, choices (`Select` + `LoadValueFromLocalWork(SelectResult)`), `CallScript`, and more, all running on real Lua 5.1
   coroutines. Engine functions VN3DS doesn't implement yet do nothing and are written to the log with the script and line.
-- **Scripts converted from Ren'Py** are cleaned up when shown: escape sequences, `{i}`/`{b}`/`{color}`/`{w}` tags,
+- **VNDS scripts converted from Ren'Py with other tools** are cleaned up when shown: escape sequences, `{i}`/`{b}`/`{color}`/`{w}` tags,
   quotes around every line, `Name: "…"` speakers, and leaked `label` statements.
 
 ## 🔨 Building
@@ -198,13 +234,23 @@ cd tools/hosttest && make
 ./hosttest image file.png 400 240 out.ppm      # decode and scale one image
 ```
 
+### Ren'Py converter for PC
+
+`tools/rpy2vnds` runs the same Ren'Py converter on desktop Linux and uses ffmpeg for videos:
+
+```sh
+cd tools/rpy2vnds && make
+./rpy2vnds "path/to/Some Game" out/SomeGame    # then copy out/SomeGame to sdmc:/vnds/novels/
+```
+
 ### Source tour
 
 ```
 source/core/   platform-independent: vfs (zip/legArchive/dirs), audio_decoder, image, script (VNDS),
-               higurashi (Lua), save (VNDS XML), util
+               higurashi (Lua), save (VNDS XML), renpy_* (Ren'Py converter), video, webm, video_transcode, util
 source/ctr/    3DS frontend: main loop, gfx (citro2d), font (stb_truetype atlas), audio (ndsp thread),
-               library, game (scene / text / menus / 3D), config, ui
+               library, importer (Ren'Py import screens), game (scene / text / menus / 3D / video), config, ui
+tools/         hosttest (headless test runner), rpy2vnds (Ren'Py converter for PC)
 cia/           RSF, banner, CIA build script
 ```
 
@@ -213,6 +259,8 @@ cia/           RSF, banner, CIA build script
 - The original [**VNDS**](https://github.com/BASLQC/vnds), and the VNDS‑Vita and Higurashi‑Vita communities, for the formats VN3DS reads.
 - Libraries: [stb_image / stb_truetype](https://github.com/nothings/stb), [dr_libs](https://github.com/mackron/dr_libs),
   [Tremor](https://gitlab.xiph.org/xiph/tremor), [FAAD2](https://github.com/knik0/faad2), [WavPack](https://github.com/dbry/WavPack),
+  [libopus / opusfile](https://opus-codec.org/), [libwebp](https://chromium.googlesource.com/webm/libwebp),
+  [libvpx](https://chromium.googlesource.com/webm/libvpx), [pl_mpeg](https://github.com/phoboslab/pl_mpeg), [jo_mpeg](https://www.jonolick.com/code),
   [Lua 5.1](https://www.lua.org/), [zlib](https://zlib.net/), [DejaVu fonts](https://dejavu-fonts.github.io/).
   See [THIRD_PARTY.md](THIRD_PARTY.md).
 - Made by **[Pedro8b](https://github.com/Pedro8b)**.
