@@ -384,7 +384,6 @@ static const int VIDEO_SLOT = 6;  // a Higurashi effect channel, unused by VNDS 
 
 bool Game::playVideo(const std::string& name) {
     stopVideo();
-    if (skipping_) return false;
     std::string base = "video/" + name;
     videoAudio_ = false;
     for (const char* e : {".wav", ".opus", ".ogg", ".mp3", ".flac"}) {
@@ -614,7 +613,8 @@ void Game::updateVideo(const ui::Input& in) {
     u64 now = osGetTime();
     // the press that advanced to the video (often in this very frame) must not skip it
     bool armed = now - videoStart_ > 400;
-    if (armed && ((in.down & (KEY_A | KEY_B | KEY_START | KEY_X)) || in.tapped || (in.held & KEY_R))) {
+    // R skips with a new press only: holding R (skipping text) lets the video play
+    if (armed && ((in.down & (KEY_A | KEY_B | KEY_START | KEY_X | KEY_R)) || in.tapped)) {
         stopVideo();
         return;
     }
@@ -1005,6 +1005,7 @@ void Game::runScript(bool fast) {
             } else if (st == Engine::WAIT_DELAY) {
                 eng_->cancelDelay();
             } else if (st == Engine::WAIT_FX) {
+                if (videoOn_) break;  // a video plays even while skipping
                 eng_->resume();
             } else if (st != Engine::RUNNING) {
                 break;
@@ -1624,7 +1625,7 @@ void Game::drawBottom() {
     gfx::drawRect(0, 0, gfx::BOT_W, gfx::BOT_H, ui::BG);
     if (videoOn_) {
         app_.font.setSize(13);
-        const std::string hint = "A / touch: skip video";
+        const std::string hint = "A / R / touch: skip video";
         app_.font.draw(hint, std::floor((gfx::BOT_W - app_.font.measure(hint)) / 2), gfx::BOT_H / 2 - 8, ui::TEXT_DIM);
         app_.font.setSize(fontSizeUsed_);
         return;

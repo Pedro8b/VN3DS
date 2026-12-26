@@ -461,7 +461,7 @@ void ScriptEngine::exec(const Cmd& c, bool fast) {
             if (!fast) host_.playSound(replaceVars(c.a[0]), atoi(c.a[1].c_str()));
             return;
         case C_VIDEO: {
-            if (fast) return;
+            // plays during skip too (only a new press skips a video, see the frontend)
             if (flush(fast)) return;
             if (host_.playVideo(replaceVars(c.a[0]))) state_ = WAIT_FX;
             return;
