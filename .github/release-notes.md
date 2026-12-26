@@ -1,21 +1,31 @@
-First public release of **VN3DS**, a visual novel player for Nintendo 3DS that plays VNDS novels from the DS, PS Vita and Android ports without converting them.
+VN3DS 1.1.0 can import **Ren'Py games** on the console itself and play **videos**.
 
 ### Downloads
-- **`VN3DS.cia`**: install with FBI; it appears on the HOME Menu.
-- **`VN3DS.3dsx`**: copy to `sdmc:/3ds/` and run from the Homebrew Launcher.
+- **`VN3DS.cia`**: install with FBI, over 1.0.0 if you have it; it appears on the HOME Menu.
+- **`VN3DS.3dsx`**: copy to `sdmc:/3ds/` (replace the old file) and run from the Homebrew Launcher.
 
 Put novels in `sdmc:/vnds/novels/`. Sound needs `sdmc:/3ds/dspfirm.cdc` (run [DSP1](https://github.com/zoogie/DSP1) once).
 
-### Features
-- Classic VNDS, Vita and Higurashi‑Vita folders, a whole novel in one `.zip`, and `.legArchive` files are all detected automatically. `vn3ds.ini` covers anything unusual.
-- Plays Ogg Vorbis, MP3, AAC/M4A (incl. HE‑AAC), WavPack, WAV and FLAC. Files are matched by name even when the extension in the script is wrong.
-- Loads PNG, JPEG, BMP, GIF, TGA and PSD at any resolution, with Fit, Zoom or Stretch.
-- Stereoscopic 3D, four screen layouts (including a standard ADV text box over the picture), and an option that stands sprites on the bottom edge of the picture. Each novel keeps its own value for that option, stored in its saves.
-- Runs Higurashi‑Vita scripts on an embedded Lua 5.1, with chapters and TIPS.
-- 30 save slots plus quick save and autosave, and a novel reopens at its last save. Saves can be loaded by DS VNDS.
-- Skip goes line by line and speeds up the longer R is held. Auto mode and a text backlog are included, and Ren'Py‑converted scripts are tidied up when shown.
+### New
+- **Ren'Py import.** Copy an unpacked Ren'Py game to the novels folder and pick it in the list. It is converted once and then opens like any other novel. Dialogue, sprites, backgrounds, music, sounds, voice, menus, variables, simple Python and screens with buttons carry over. Complex Python, minigames, layered images and Live2D don't; `renpy_import.txt` in the converted folder lists what was skipped or simplified. [How to import](https://github.com/Pedro8b/VN3DS/blob/main/README.md#-renpy-games)
+- **Videos.** WebM videos of a Ren'Py game can be kept as videos, turned into still frames, or skipped. Full conversion is slow on the console: a game with 33 seconds of 1080p video took about 20 minutes on an Old 3DS. The PC converter [`tools/rpy2vnds`](https://github.com/Pedro8b/VN3DS/blob/main/tools/rpy2vnds/README.md) is much faster (build it from source).
+- **Choices in Higurashi scripts** (`Select`). They are stored in saves, so loading keeps the branch you picked.
+- **Ogg Opus** sound and **WebP** pictures.
+- `video` and `beep` (voice beeps) commands for VNDS scripts.
 
-Runs on Old 3DS / 2DS and New 3DS / 2DS XL.
+### Fixed
+- Zipped novels no longer run out of memory when switching between long songs.
+- Pictures taller or wider than 1024 pixels keep their proportions.
+
+Ren'Py import and video were tested on an Old 3DS, not yet on other models. If a game doesn't convert well, open an [issue](https://github.com/Pedro8b/VN3DS/issues) and attach its `renpy_import.txt`.
 
 ---
-**RU:** первый публичный релиз. Описание на русском в [README.ru.md](https://github.com/Pedro8b/VN3DS/blob/main/README.ru.md).
+**RU:** VN3DS 1.1.0 умеет импортировать **игры на Ren'Py** прямо на консоли и показывать **видео**.
+
+- **Импорт Ren'Py.** Скопируй распакованную игру в папку новелл и выбери её в списке: она один раз сконвертируется и дальше открывается как обычная новелла. Сложный Python, мини-игры, layered images и Live2D не переносятся. [Как импортировать](https://github.com/Pedro8b/VN3DS/blob/main/README.ru.md#-игры-на-renpy)
+- **Видео** из Ren'Py-игр (WebM): целиком, кадрами или без них. Полная конвертация на консоли долгая: 33 секунды 1080p на Old 3DS заняли около 20 минут.
+- **Выборы в скриптах Higurashi** (`Select`), они сохраняются вместе с игрой.
+- Звук **Ogg Opus**, картинки **WebP**, команды `video` и `beep` для скриптов VNDS.
+- Исправлено: новеллам в zip теперь хватает памяти при смене длинных треков; картинки больше 1024 пикселей не искажаются.
+
+Импорт и видео проверены на Old 3DS, на других моделях пока нет. `VN3DS.cia` ставится поверх 1.0.0.

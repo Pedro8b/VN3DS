@@ -119,10 +119,6 @@ The decoder is then chosen from the file's first bytes, so a mislabelled `.ogg` 
 
 ## 🐍 Ren'Py games
 
-> [!NOTE]
-> Ren'Py import and video came after version 1.0.0. Until the next release you need a build of the current `main` branch
-> (see [Building](#-building)).
-
 1. Unpack the game and copy its folder (the one that holds `game/`) to `sdmc:/vnds/novels/`. The import does not look inside a `.zip`.
 2. Pick the game in the list. Games that are not converted yet are marked **Ren'Py: A to convert**.
 3. If the game has videos, choose what to do with them (the console can convert WebM; other formats are skipped):
